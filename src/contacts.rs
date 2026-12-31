@@ -34,6 +34,11 @@ impl Person {
         }
     }
 
+    /// Their chat on WhatsApp. The owner's is only known once they write.
+    pub fn chat(&self) -> String {
+        format!("{}@s.whatsapp.net", self.key())
+    }
+
     /// Instinct is another AI assistant. Its messages go to the owner, never to our model.
     pub fn is_instinct(&self) -> bool {
         self.name().trim().eq_ignore_ascii_case("instinct")
@@ -54,6 +59,23 @@ pub fn without_ninth_digit(phone: &str) -> String {
 pub fn full_number(text: &str) -> Option<String> {
     let digits: String = text.chars().filter(char::is_ascii_digit).collect();
     (10..=15).contains(&digits.len()).then_some(digits)
+}
+
+/// The words of a name, without case or accents.
+fn plain(name: &str) -> Vec<String> {
+    let letters = name.to_lowercase();
+    let letters = letters.chars().map(|letter| match letter {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        other => other,
+    });
+    let letters: String = letters.collect();
+    letters.split_whitespace().map(String::from).collect()
 }
 
 /// Id of the entry that comes from the settings, not from the phone.
@@ -122,6 +144,33 @@ impl Contacts {
         self.first("LOWER(TRIM(name)) = ?1", "instinct")
     }
 
+    /// People whose name is `name` or, without one, whose name has all of its words.
+    /// Case and accents do not matter.
+    pub fn named(&self, name: &str) -> Result<Vec<Person>> {
+        let wanted = plain(name);
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.db();
+        let mut query = db.prepare("SELECT phone, name FROM contacts GROUP BY match_phone")?;
+        let rows = query.query_map([], |row| {
+            Ok(Person::Contact {
+                phone: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        let mut people = rows.collect::<Result<Vec<_>, _>>()?;
+        if people.iter().any(|person| plain(person.name()) == wanted) {
+            people.retain(|person| plain(person.name()) == wanted);
+        } else {
+            people.retain(|person| {
+                let words = plain(person.name());
+                wanted.iter().all(|word| words.contains(word))
+            });
+        }
+        Ok(people)
+    }
+
     fn first(&self, condition: &str, value: &str) -> Result<Option<Person>> {
         let sql = format!(
             "SELECT phone, name FROM contacts WHERE {condition} ORDER BY id <> ?2, id LIMIT 1"
@@ -150,6 +199,33 @@ pub(crate) mod tests {
             phone: phone.into(),
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn finds_people_by_name() {
+        let book = Contacts::open(":memory:").unwrap();
+        for (id, phone, name) in [
+            ("a", "1", "Ana"),
+            ("b", "2", "Ana Paula"),
+            ("c", "3", "José da Silva"),
+            ("d", "4", "Mariana"),
+            ("e", "3", "José da Silva"),
+        ] {
+            book.save(id, phone, name).unwrap();
+        }
+        let named = |name: &str| -> Vec<String> {
+            let found = book.named(name).unwrap();
+            found.iter().map(|p| p.key().to_string()).collect()
+        };
+        assert_eq!(named(" ANA "), ["1"]);
+        assert_eq!(named("paula"), ["2"]);
+        assert_eq!(named("jose"), ["3"]);
+        assert_eq!(named("José Silva"), ["3"]);
+        assert!(named("Bia").is_empty());
+        assert!(named("").is_empty());
+        book.save("f", "5", "Ana Lima").unwrap();
+        book.remove("a").unwrap();
+        assert_eq!(named("ana").len(), 2);
     }
 
     #[test]

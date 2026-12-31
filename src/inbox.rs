@@ -117,6 +117,12 @@ impl Inbox {
         Ok(self.db.query_row(sql, [person.key()], |row| row.get(0))?)
     }
 
+    /// When a message arrived, in Unix time.
+    pub fn arrived_at(&self, id: &str) -> Result<i64> {
+        let sql = "SELECT unixepoch(created_at) FROM inbox WHERE id = ?1";
+        Ok(self.db.query_row(sql, [id], |row| row.get(0))?)
+    }
+
     /// Where the owner last wrote from.
     pub fn owner_chat(&self) -> Result<Option<String>> {
         let sql = "SELECT chat FROM inbox WHERE person = ?1 ORDER BY seq DESC LIMIT 1";

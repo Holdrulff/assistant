@@ -12,9 +12,12 @@ mod tools;
 mod whatsapp;
 mod worker;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
 
 use config::Config;
+use contacts::Contacts;
 use harness::Harness;
 use llm::DeepSeek;
 use memory::Memory;
@@ -38,6 +41,9 @@ async fn main() -> Result<()> {
         utc_offset: config.utc_offset,
         system_prompt: config.system_prompt,
         trusted: config.trusted_numbers,
+        contacts: Arc::new(Contacts::open(&config.db_path)?),
+        owner_name: config.owner_name,
+        summary_time: config.summary_time,
         limits: config.limits,
     };
 

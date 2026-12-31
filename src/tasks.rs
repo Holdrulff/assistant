@@ -1,11 +1,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::memory::DAYS;
+use crate::memory::{DAYS, add_column};
 
 const MAX_TEXT: usize = 300;
+const MAX_MESSAGE: usize = 1_000;
 const MAX_ACTIVE: u32 = 50;
 const MINUTE: i64 = 60;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -14,19 +16,75 @@ const DAY: i64 = 24 * 60 * MINUTE;
 const LATE: i64 = 5 * MINUTE;
 const RETRY: i64 = 5 * MINUTE;
 
-/// A reminder for the owner. Times are Unix seconds.
+/// Later than this, something for someone else is no longer sent.
+const TOO_LATE: i64 = 15 * MINUTE;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// The owner asked to be reminded.
+    Remind,
+    /// Something the program itself has to tell the owner.
+    Notice,
+    /// A message to a contact.
+    Send,
+    /// A task for Instinct.
+    Instinct,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Remind => "remind",
+            Kind::Notice => "notice",
+            Kind::Send => "send",
+            Kind::Instinct => "instinct",
+        }
+    }
+
+    fn for_the_owner(self) -> bool {
+        matches!(self, Kind::Remind | Kind::Notice)
+    }
+}
+
+impl FromSql for Kind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let all = [Kind::Remind, Kind::Notice, Kind::Send, Kind::Instinct];
+        let name = value.as_str()?;
+        let found = all.into_iter().find(|kind| kind.name() == name);
+        found.ok_or(FromSqlError::InvalidType)
+    }
+}
+
+/// Something for someone else. It needs the owner's "yes".
+pub struct Proposal<'a> {
+    pub kind: Kind,
+    pub phone: &'a str,
+    pub name: &'a str,
+    /// Exactly what will be sent.
+    pub text: &'a str,
+    /// Local time. None means right after the "yes".
+    pub when: Option<&'a str>,
+    pub repeat: &'a str,
+}
+
+/// Something to send later. Times are Unix seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     pub id: i64,
+    pub kind: Kind,
+    /// Who gets it. Empty when it is the owner.
+    pub phone: String,
+    pub name: String,
     pub text: String,
     /// `none`, `daily`, `weekdays`, `weekly` or `monthly`.
     pub repeat: String,
+    /// 0 in a proposal without a time.
     pub due_at: i64,
     /// An earlier send may have worked.
     pub uncertain: bool,
 }
 
-const COLUMNS: &str = "id, text, repeat, due_at, uncertain";
+const COLUMNS: &str = "id, text, repeat, due_at, uncertain, kind, phone, name";
 
 fn read_task(row: &Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -35,13 +93,16 @@ fn read_task(row: &Row) -> rusqlite::Result<Task> {
         repeat: row.get(2)?,
         due_at: row.get(3)?,
         uncertain: row.get(4)?,
+        kind: row.get(5)?,
+        phone: row.get(6)?,
+        name: row.get(7)?,
     })
 }
 
 /// Things to do later. Survives restarts.
 ///
-/// States: `active`, `sending` (found after a restart, it means "maybe sent"), `done`,
-/// `failed` and `cancelled`.
+/// States: `proposed` (waits for a "yes"), `active`, `sending` (found after a restart, it
+/// means "maybe sent"), `done`, `failed` and `cancelled`.
 pub struct Tasks {
     db: Connection,
     utc_offset: String,
@@ -69,8 +130,17 @@ impl Tasks {
                  uncertain INTEGER NOT NULL DEFAULT 0,
                  sent_at INTEGER,
                  state TEXT NOT NULL DEFAULT 'active'
+             );
+             CREATE TABLE IF NOT EXISTS summary (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 day TEXT NOT NULL
              );",
         )?;
+        add_column(&db, "tasks", "kind", "TEXT NOT NULL DEFAULT 'remind'")?;
+        add_column(&db, "tasks", "phone", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&db, "tasks", "name", "TEXT NOT NULL DEFAULT ''")?;
+        // When the owner received the preview.
+        add_column(&db, "tasks", "shown_at", "INTEGER")?;
         Ok(Self {
             db,
             utc_offset: utc_offset.into(),
@@ -84,6 +154,100 @@ impl Tasks {
         if text.is_empty() || text.chars().count() > MAX_TEXT {
             bail!("text must have 1 to {MAX_TEXT} characters");
         }
+        let due_at = self.first_time(when, repeat, now)?;
+        let active = self.active()?;
+        let same = |t: &&Task| {
+            t.kind == Kind::Remind && t.due_at == due_at && t.text == text && t.repeat == repeat
+        };
+        if let Some(task) = active.iter().find(same) {
+            return Ok(task.clone());
+        }
+        self.check_room()?;
+        let task = Proposal {
+            kind: Kind::Remind,
+            phone: "",
+            name: "",
+            text: &text,
+            when: Some(when),
+            repeat,
+        };
+        self.insert(&task, due_at, "active")
+    }
+
+    /// Prepares something for someone else. Nothing happens before `confirm`.
+    /// Only one can wait at a time: a "yes" has to mean one thing.
+    pub fn propose(&self, proposal: &Proposal, now: i64) -> Result<Task> {
+        let length = proposal.text.trim().chars().count();
+        if length == 0 || length > MAX_MESSAGE {
+            bail!("the text must have 1 to {MAX_MESSAGE} characters");
+        }
+        let due_at = match proposal.when {
+            Some(when) => self.first_time(when, proposal.repeat, now)?,
+            None if proposal.repeat == "none" => 0,
+            None => bail!("something that repeats needs the first date and time"),
+        };
+        self.check_room()?;
+        if let Some((_, None)) = self.proposal()? {
+            bail!("only one at a time: the owner has to answer about the first one before");
+        }
+        self.drop_proposal()?;
+        self.insert(proposal, due_at, "proposed")
+    }
+
+    /// What waits for a "yes", and since when the owner has seen it.
+    pub fn proposal(&self) -> Result<Option<(Task, Option<i64>)>> {
+        let sql = format!("SELECT {COLUMNS}, shown_at FROM tasks WHERE state = 'proposed'");
+        let found = self
+            .db
+            .query_row(&sql, [], |row| Ok((read_task(row)?, row.get(8)?)));
+        Ok(found.optional()?)
+    }
+
+    /// The owner has received the preview.
+    pub fn shown(&self, now: i64) -> Result<()> {
+        let sql = "UPDATE tasks SET shown_at = ?1 WHERE state = 'proposed' AND shown_at IS NULL";
+        self.db.execute(sql, [now])?;
+        Ok(())
+    }
+
+    pub fn confirm(&self, task: &Task, now: i64) -> Result<()> {
+        let due_at = if task.due_at == 0 { now } else { task.due_at };
+        self.db.execute(
+            "UPDATE tasks SET state = 'active', due_at = ?2, try_at = ?2 WHERE id = ?1",
+            [task.id, due_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn drop_proposal(&self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM tasks WHERE state = 'proposed'", [])?;
+        Ok(())
+    }
+
+    /// Tells the owner something as soon as possible.
+    pub fn notice(&self, text: &str, now: i64) -> Result<()> {
+        let notice = Proposal {
+            kind: Kind::Notice,
+            phone: "",
+            name: "",
+            text,
+            when: None,
+            repeat: "none",
+        };
+        self.insert(&notice, now, "active")?;
+        Ok(())
+    }
+
+    /// Returns true once for each day.
+    pub fn first_summary_of(&self, day: &str) -> Result<bool> {
+        let sql = "INSERT INTO summary (id, day) VALUES (1, ?1)
+                   ON CONFLICT (id) DO UPDATE SET day = ?1 WHERE day <> ?1";
+        Ok(self.db.execute(sql, [day])? > 0)
+    }
+
+    /// Checks a time given by the model and turns it into Unix time.
+    fn first_time(&self, when: &str, repeat: &str, now: i64) -> Result<i64> {
         if !["none", "daily", "weekdays", "weekly", "monthly"].contains(&repeat) {
             bail!("repeat must be none, daily, weekdays, weekly or monthly");
         }
@@ -98,31 +262,45 @@ impl Tasks {
         if due_at > now + 366 * DAY {
             bail!("that is more than a year ahead");
         }
+        Ok(due_at)
+    }
 
-        let active = self.active()?;
-        let same = |t: &&Task| t.due_at == due_at && t.text == text && t.repeat == repeat;
-        if let Some(task) = active.iter().find(same) {
-            return Ok(task.clone());
+    fn check_room(&self) -> Result<()> {
+        if self.active()?.len() >= MAX_ACTIVE as usize {
+            bail!("there are already {MAX_ACTIVE} things to do: cancel one first");
         }
-        if active.len() >= MAX_ACTIVE as usize {
-            bail!("there are already {MAX_ACTIVE} reminders: cancel one first");
-        }
+        Ok(())
+    }
+
+    fn insert(&self, task: &Proposal, due_at: i64, state: &str) -> Result<Task> {
         let sql = format!(
-            "INSERT INTO tasks (text, repeat, day, due_at, try_at)
-             VALUES (?1, ?2, strftime('%d', ?3, 'unixepoch', ?4), ?3, ?3) RETURNING {COLUMNS}"
+            "INSERT INTO tasks (text, repeat, day, due_at, try_at, kind, phone, name, state)
+             VALUES (?1, ?2, strftime('%d', ?3, 'unixepoch', ?4), ?3, ?3, ?5, ?6, ?7, ?8)
+             RETURNING {COLUMNS}"
         );
-        let values = params![text, repeat, due_at, self.utc_offset];
+        let values = params![
+            task.text.trim(),
+            task.repeat,
+            due_at,
+            self.utc_offset,
+            task.kind.name(),
+            task.phone,
+            task.name,
+            state,
+        ];
         Ok(self.db.query_row(&sql, values, read_task)?)
     }
 
     /// What is still to come, soonest first.
     pub fn active(&self) -> Result<Vec<Task>> {
-        self.list("state = 'active' AND ?1 = ?1 ORDER BY due_at, id", 0)
+        let filter = "state = 'active' AND kind <> 'notice' AND ?1 = ?1 ORDER BY due_at, id";
+        self.list(filter, 0)
     }
 
     /// Sent in the last 12 hours, so that "remind me again in an hour" makes sense.
     pub fn recently_sent(&self, now: i64) -> Result<Vec<Task>> {
-        self.list("sent_at > ?1 ORDER BY sent_at DESC LIMIT 5", now - DAY / 2)
+        let filter = "sent_at > ?1 AND kind <> 'notice' ORDER BY sent_at DESC LIMIT 5";
+        self.list(filter, now - DAY / 2)
     }
 
     fn list(&self, filter: &str, value: i64) -> Result<Vec<Task>> {
@@ -151,9 +329,29 @@ impl Tasks {
         self.finish(task, "done", now)
     }
 
-    /// The result is unknown. A reminder lost is worse than one repeated, so it gets
-    /// one more try, and only one.
+    /// Whether it no longer makes sense to send this. Reminders always do.
+    pub fn too_late(&self, task: &Task, now: i64) -> bool {
+        !task.kind.for_the_owner() && now > task.due_at + TOO_LATE
+    }
+
+    /// Gives up on something for someone else and tells the owner.
+    pub fn not_sent(&self, task: &Task, why: &str, now: i64) -> Result<()> {
+        let text = format!("Not sent to {}, {why}: {}", task.name, task.text);
+        self.notice(&text, now)?;
+        self.finish(task, "failed", now)
+    }
+
+    /// The result is unknown. Something for someone else is never repeated: the owner is
+    /// told. A reminder lost is worse than one repeated, so it gets one more try.
     pub fn failed(&self, task: &Task, now: i64) -> Result<()> {
+        if !task.kind.for_the_owner() {
+            let text = format!(
+                "This may not have reached {}, and I will not send it again: {}",
+                task.name, task.text
+            );
+            self.notice(&text, now)?;
+            return self.finish(task, "failed", now);
+        }
         if task.uncertain {
             return self.finish(task, "failed", now);
         }
@@ -207,8 +405,10 @@ impl Tasks {
         Ok(next)
     }
 
-    /// Sends cut by a crash. Returns how many there were.
+    /// Handles sends cut by a crash and returns how many there were. A proposal is
+    /// forgotten: the owner may not have seen it.
     pub fn recover(&self, now: i64) -> Result<usize> {
+        self.drop_proposal()?;
         let cut = self.list("state = 'sending' AND ?1 = ?1", 0)?;
         for task in &cut {
             self.failed(task, now)?;
@@ -238,21 +438,45 @@ impl Tasks {
         Ok(())
     }
 
-    /// One line for lists: number, day, time, repetition and text.
+    /// One line for lists: number, day, time, repetition, who gets it and text.
     pub fn describe(&self, task: &Task) -> Result<String> {
-        let day = DAYS[self.weekday(task.due_at)?];
+        let who = match task.name.as_str() {
+            "" => String::new(),
+            name => format!(", to {name}"),
+        };
+        let when = self.when(task)?;
+        Ok(format!("#{} {when}{who}: {}", task.id, task.text))
+    }
+
+    /// What the owner has to say "yes" to.
+    pub fn preview(&self, task: &Task) -> Result<String> {
+        Ok(format!(
+            "To: {}\nWhen: {}\nText: {}\n\nTo confirm, answer only \"yes\" or \"sim\". Anything else cancels.",
+            task.name,
+            self.when(task)?,
+            task.text
+        ))
+    }
+
+    fn when(&self, task: &Task) -> Result<String> {
+        if task.due_at == 0 {
+            return Ok("now".into());
+        }
+        let day = self.weekday_name(task.due_at)?;
         let repeat = match task.repeat.as_str() {
             "none" => String::new(),
             repeat => format!(" ({repeat})"),
         };
-        let when = self.local(task.due_at)?;
-        Ok(format!("#{} {day} {when}{repeat}: {}", task.id, task.text))
+        Ok(format!("{day} {}{repeat}", self.local(task.due_at)?))
     }
 
-    /// What the owner receives.
+    /// The text as it is sent.
     pub fn message(&self, task: &Task, now: i64) -> Result<String> {
-        let mut text = format!("⏰ {}", task.text);
-        if now > task.due_at + LATE {
+        let mut text = task.text.clone();
+        if task.kind == Kind::Remind {
+            text = format!("⏰ {text}");
+        }
+        if task.kind == Kind::Remind && now > task.due_at + LATE {
             text += &format!("\n(late: it was for {})", self.local(task.due_at)?);
         }
         if task.uncertain {
@@ -267,8 +491,12 @@ impl Tasks {
         Ok(self.db.query_row(sql, values, |row| row.get(0))?)
     }
 
+    pub fn weekday_name(&self, at: i64) -> Result<&'static str> {
+        Ok(DAYS[self.weekday(at)?])
+    }
+
     /// Accepts only real dates with a time.
-    fn unix(&self, when: &str) -> Result<i64> {
+    pub fn unix(&self, when: &str) -> Result<i64> {
         let sql = "SELECT unixepoch(?1) - (unixepoch('2000-01-01', ?2) - unixepoch('2000-01-01'))
                    WHERE strftime('%Y-%m-%d %H:%M', ?1) IS ?1";
         let found = self
@@ -295,6 +523,14 @@ impl Tasks {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    impl Tasks {
+        /// Makes the preview older, or newer with a negative number.
+        pub fn age_proposal(&self, seconds: i64) {
+            let sql = "UPDATE tasks SET shown_at = shown_at - ?1 WHERE state = 'proposed'";
+            self.db.execute(sql, [seconds]).unwrap();
+        }
+    }
     use crate::inbox::tests::TempDb;
 
     /// Thursday, 2026-12-31 10:00 in Brasilia.
@@ -500,6 +736,143 @@ pub(crate) mod tests {
         assert!(!t.cancel(1).unwrap());
         assert_eq!(t.due(NOW + DAY).unwrap(), None);
         assert_eq!(t.add("2026-12-31 11:00", "b", "none", NOW).unwrap().id, 2);
+    }
+
+    fn message(when: Option<&str>) -> Proposal<'_> {
+        Proposal {
+            kind: Kind::Send,
+            phone: "1",
+            name: "Ana",
+            text: "I will be late",
+            when,
+            repeat: "none",
+        }
+    }
+
+    #[test]
+    fn a_proposal_does_nothing_until_confirmed() {
+        let t = tasks();
+        t.propose(&message(Some("2026-12-31 11:00")), NOW).unwrap();
+        t.propose(&message(None), NOW).unwrap_err();
+        assert_eq!(t.due(NOW + DAY).unwrap(), None);
+        assert!(t.active().unwrap().is_empty());
+        let (task, shown) = t.proposal().unwrap().unwrap();
+        assert_eq!(shown, None);
+        let preview = t.preview(&task).unwrap();
+        for part in ["Ana", "Thursday 2026-12-31 11:00", "I will be late"] {
+            assert!(preview.contains(part), "{preview}");
+        }
+        t.confirm(&task, NOW).unwrap();
+        assert_eq!(t.proposal().unwrap(), None);
+        let due = t.due(NOW + 60 * MINUTE).unwrap().unwrap();
+        assert_eq!((due.kind, due.phone.as_str()), (Kind::Send, "1"));
+        assert_eq!(
+            times(&t),
+            ["#1 Thursday 2026-12-31 11:00, to Ana: I will be late"]
+        );
+    }
+
+    #[test]
+    fn without_a_time_it_goes_right_after_the_yes() {
+        let t = tasks();
+        let task = t.propose(&message(None), NOW).unwrap();
+        assert!(t.preview(&task).unwrap().contains("now"));
+        t.confirm(&task, NOW + 300).unwrap();
+        assert_eq!(t.due(NOW + 300).unwrap().unwrap().due_at, NOW + 300);
+    }
+
+    #[test]
+    fn a_new_proposal_replaces_one_already_shown() {
+        let t = tasks();
+        t.propose(&message(None), NOW).unwrap();
+        t.shown(NOW + 1).unwrap();
+        let second = t.propose(&message(None), NOW + 2).unwrap();
+        assert_eq!(t.proposal().unwrap(), Some((second, None)));
+    }
+
+    #[test]
+    fn a_restart_drops_the_proposal() {
+        let t = tasks();
+        t.propose(&message(None), NOW).unwrap();
+        t.recover(NOW).unwrap();
+        assert_eq!(t.proposal().unwrap(), None);
+    }
+
+    #[test]
+    fn refuses_bad_proposals() {
+        let t = tasks();
+        let long = "x".repeat(MAX_MESSAGE + 1);
+        for bad in [
+            Proposal {
+                text: " ",
+                ..message(None)
+            },
+            Proposal {
+                text: &long,
+                ..message(None)
+            },
+            Proposal {
+                repeat: "daily",
+                ..message(None)
+            },
+            message(Some("2020-01-01 10:00")),
+        ] {
+            assert!(t.propose(&bad, NOW).is_err());
+        }
+        assert_eq!(t.proposal().unwrap(), None);
+    }
+
+    #[test]
+    fn a_doubtful_message_to_others_is_never_repeated() {
+        for crash in [false, true] {
+            let t = tasks();
+            let task = t.propose(&message(None), NOW).unwrap();
+            t.confirm(&task, NOW).unwrap();
+            let task = t.due(NOW).unwrap().unwrap();
+            t.start(&task).unwrap();
+            if crash {
+                t.recover(NOW).unwrap();
+            } else {
+                t.failed(&task, NOW).unwrap();
+            }
+            let notice = t.due(NOW).unwrap().unwrap();
+            assert_eq!(notice.kind, Kind::Notice);
+            assert!(notice.text.contains("Ana") && notice.text.contains("I will be late"));
+            // The owner does not manage notices.
+            assert!(t.active().unwrap().is_empty());
+            t.sent(&notice, NOW).unwrap();
+            assert_eq!(t.due(NOW + DAY).unwrap(), None);
+            assert!(t.recently_sent(NOW).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_messages_to_others_get_too_late() {
+        let t = tasks();
+        let mine = t.add("2026-12-31 10:00", "a", "none", NOW).unwrap();
+        assert!(!t.too_late(&mine, NOW + DAY));
+        let task = t.propose(&message(None), NOW).unwrap();
+        t.confirm(&task, NOW).unwrap();
+        let task = t.active().unwrap().pop().unwrap();
+        assert!(!t.too_late(&task, NOW + 15 * MINUTE));
+        assert!(t.too_late(&task, NOW + 16 * MINUTE));
+    }
+
+    #[test]
+    fn opens_a_database_from_before_messages() {
+        let file = TempDb::new("old-tasks");
+        let old = Connection::open(&file.0).unwrap();
+        old.execute_batch(
+            "CREATE TABLE tasks (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, repeat TEXT NOT NULL,
+                 day INTEGER NOT NULL, due_at INTEGER NOT NULL, try_at INTEGER NOT NULL,
+                 uncertain INTEGER NOT NULL DEFAULT 0, sent_at INTEGER,
+                 state TEXT NOT NULL DEFAULT 'active');
+             INSERT INTO tasks (text, repeat, day, due_at, try_at) VALUES ('a', 'daily', 1, 5, 5);",
+        )
+        .unwrap();
+        let t = Tasks::open(&file.0, "-03:00").unwrap();
+        assert_eq!(t.due(5).unwrap().unwrap().kind, Kind::Remind);
     }
 
     #[test]
