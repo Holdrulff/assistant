@@ -86,9 +86,9 @@ Each stage ends working and tested before the next one starts.
 0. **Quick proof (done):** `whatsapp-rust` 0.9.0 compiles in Docker together with `rusqlite` 0.43 (0.44 conflicts). No number was linked.
 1. **Terminal (code ready; still to talk with the real key):** chat with DeepSeek, memory in SQLite, spending cap.
 2. **WhatsApp (code ready, number linked; real answers confirmed):** QR login with the other number, sender filter, deduplication and resuming.
-3. **Internet and documents:** tool loop, search, page reading, Markdown to Word/PDF with `pandoc`.
-   The tool loop is ready (up to 4 model calls per message); it came with the memory.
-4. **GitHub and code:** isolated workspace, `git`, `gh`, OpenCode and confirmations.
+3. **Memory (done):** facts, search and the tool loop.
+
+What comes next is split into batches, each with its own spec: [specs/README.md](specs/README.md).
 
 ## 7. Acceptance criteria (stages 1 and 2)
 
@@ -108,8 +108,7 @@ Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple ow
 
 ## 9. Open questions
 
-- Web search: DeepSeek has its own search and page reading tools. Evaluate them first in stage 3.
-- How the harness drives the workspace without the Docker socket. Decide in stage 4.
+Each batch in [specs](specs/README.md) lists its own, with a suggestion.
 
 ## 10. References
 

@@ -49,6 +49,16 @@ pub fn add_column(db: &Connection, table: &str, column: &str, definition: &str) 
     Ok(())
 }
 
+pub const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
 /// Everything that survives a restart: messages and spending.
 pub struct Memory {
     db: Connection,
@@ -113,22 +123,13 @@ impl Memory {
 
     /// Weekday, date and time at `utc_offset` (like "-03:00").
     pub fn local_time(&self, utc_offset: &str) -> Result<String> {
-        let days = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
-        ];
         // SQLite returns NULL for an offset it does not understand, and that becomes an error.
         let sql = "SELECT CAST(strftime('%w', 'now', ?1) AS INTEGER),
                           strftime('%Y-%m-%d %H:%M', 'now', ?1)";
         let (day, time): (u8, String) = self
             .db
             .query_row(sql, [utc_offset], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(format!("{}, {time}", days[usize::from(day)]))
+        Ok(format!("{}, {time}", DAYS[usize::from(day)]))
     }
 
     /// US$ spent today. The day turns at midnight UTC (9 pm in Brasilia).
