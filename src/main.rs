@@ -6,6 +6,7 @@ mod instinct;
 mod llm;
 mod memory;
 mod pacer;
+mod tasks;
 mod terminal;
 mod tools;
 mod whatsapp;
@@ -17,6 +18,7 @@ use config::Config;
 use harness::Harness;
 use llm::DeepSeek;
 use memory::Memory;
+use tasks::Tasks;
 use whatsapp::Owner;
 
 #[tokio::main]
@@ -30,6 +32,7 @@ async fn main() -> Result<()> {
         .context("invalid value in UTC_OFFSET, use something like -03:00")?;
     let harness = Harness {
         model: DeepSeek::new(&config)?,
+        tasks: Tasks::open(&config.db_path, &config.utc_offset)?,
         memory,
         model_name: config.model,
         utc_offset: config.utc_offset,

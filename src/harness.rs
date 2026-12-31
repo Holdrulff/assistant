@@ -5,6 +5,7 @@ use crate::config::Limits;
 use crate::contacts::{Person, without_ninth_digit};
 use crate::llm::Model;
 use crate::memory::{Fact, Memory, Message};
+use crate::tasks::{Tasks, unix_now};
 use crate::tools;
 
 /// Most calls to the model for one message. The last one has to be the answer.
@@ -12,6 +13,9 @@ const MAX_STEPS: u32 = 4;
 
 /// Most characters of facts in each prompt. The model can search for the others.
 const MAX_FACTS_SIZE: usize = 6_000;
+
+/// Most reminders in each prompt.
+const MAX_TASKS_SHOWN: usize = 20;
 
 /// Orders for the program itself. They never reach the model.
 #[derive(Debug, PartialEq)]
@@ -22,6 +26,8 @@ pub enum Command {
     Forget,
     /// See or erase what the bot knows. Holds what came after the command.
     Memory(String),
+    /// See or cancel reminders. Holds what came after the command.
+    Tasks(String),
     /// A task for Instinct.
     Instinct(String),
 }
@@ -36,6 +42,7 @@ impl Command {
             "/cost" if rest.is_empty() => Some(Self::Cost),
             "/forget" if rest.is_empty() => Some(Self::Forget),
             "/memory" => Some(Self::Memory(rest.into())),
+            "/tasks" => Some(Self::Tasks(rest.into())),
             "/instinct" => Some(Self::Instinct(rest.into())),
             _ => None,
         }
@@ -46,6 +53,7 @@ impl Command {
 pub struct Harness<M: Model> {
     pub model: M,
     pub memory: Memory,
+    pub tasks: Tasks,
     pub system_prompt: String,
     /// Told to the model, which does not know its own name.
     pub model_name: String,
@@ -78,6 +86,7 @@ impl<M: Model> Harness<M> {
             Some(Command::Cost) => return self.spending(),
             Some(Command::Forget) => {
                 let count = self.memory.forget(person)?;
+                self.tasks.forget_finished()?;
                 let mut text = format!("Forgot our conversation ({count} messages).");
                 let facts = self.memory.facts(person)?.len();
                 if facts > 0 {
@@ -86,6 +95,7 @@ impl<M: Model> Harness<M> {
                 return Ok(text);
             }
             Some(Command::Memory(rest)) => return self.memory_command(person, &rest),
+            Some(Command::Tasks(rest)) => return self.tasks_command(&rest),
             Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
             Some(Command::Denied) => return Ok("Only my owner can use that command.".into()),
             None => {}
@@ -96,7 +106,7 @@ impl<M: Model> Harness<M> {
         messages.push(Message::new("system", &self.instructions(person)?));
         messages.push(Message::new("user", question));
 
-        let tools = tools::definitions();
+        let tools = tools::definitions(person);
         for step in 1..=MAX_STEPS {
             let worst = self.worst_case(&messages, &tools)?;
             if self.memory.spent_today()? + worst > self.budget(person) {
@@ -122,7 +132,13 @@ impl<M: Model> Harness<M> {
                 tool_call_id: Some(call.id.clone()),
                 ..Message::new(
                     "tool",
-                    &tools::run(&mut self.memory, person, &self.utc_offset, call),
+                    &tools::run(
+                        &mut self.memory,
+                        &self.tasks,
+                        person,
+                        &self.utc_offset,
+                        call,
+                    ),
                 )
             });
             let results: Vec<_> = results.collect();
@@ -166,6 +182,65 @@ impl<M: Model> Harness<M> {
         })
     }
 
+    fn tasks_command(&self, rest: &str) -> Result<String> {
+        if rest.is_empty() {
+            let list = self.tasks_to_come(usize::MAX)?;
+            if list.is_empty() {
+                return Ok("There are no reminders to come.".into());
+            }
+            return Ok(format!(
+                "To come:{list}\n\nTo cancel: /tasks cancel <number>."
+            ));
+        }
+        let id = rest.strip_prefix("cancel").map(str::trim);
+        let id = id.and_then(|text| text.trim_start_matches('#').parse().ok());
+        let Some(id) = id else {
+            return Ok("Use /tasks or /tasks cancel <number>.".into());
+        };
+        Ok(if self.tasks.cancel(id)? {
+            format!("Cancelled #{id}.")
+        } else {
+            format!("There is no task #{id}.")
+        })
+    }
+
+    /// The soonest reminders, one per line.
+    fn tasks_to_come(&self, most: usize) -> Result<String> {
+        let tasks = self.tasks.active()?;
+        let mut text = String::new();
+        for task in tasks.iter().take(most) {
+            text += "\n";
+            text += &self.tasks.describe(task)?;
+        }
+        if tasks.len() > most {
+            text += "\n(there are more: your owner sees all of them with /tasks)";
+        }
+        Ok(text)
+    }
+
+    fn task_instructions(&self) -> Result<String> {
+        let mut text = String::from(
+            "\n\nYou can remind your owner of something at a set time, once or repeating. Use \
+             remind_me when they ask for it, and only say it is set after the tool confirmed it. \
+             Then tell them the day and time. If they did not say when, ask. When they only \
+             mention an appointment, save it with remember; you may offer a reminder, once. \
+             Reminders can arrive a few minutes late.",
+        );
+        let list = self.tasks_to_come(MAX_TASKS_SHOWN)?;
+        if !list.is_empty() {
+            text += "\n\nReminders to come:";
+            text += &list;
+        }
+        let sent = self.tasks.recently_sent(unix_now()?)?;
+        if !sent.is_empty() {
+            text += "\n\nReminders you sent in the last hours:";
+            for task in sent {
+                text += &format!("\n{}", task.text);
+            }
+        }
+        Ok(text)
+    }
+
     /// What the model knows about the person, as far as it fits.
     fn known_facts(&self, person: &Person) -> Result<String> {
         let mut text = String::new();
@@ -188,25 +263,28 @@ impl<M: Model> Harness<M> {
             self.system_prompt, self.model_name
         );
         text += "\n\nYou are a WhatsApp bot that reads and writes text only. You cannot see images, \
-                 audio or files, browse the internet, set reminders, write to other people or open the \
-                 phone or its address book. Never claim otherwise. Messages may take some seconds \
-                 to be answered, and you never write first.";
+                 audio or files, browse the internet, write to other people or open the phone or its \
+                 address book. Never claim otherwise. Messages may take some seconds to be \
+                 answered.";
         if *person == Person::Owner {
             text += "\n\nYour owner can send these commands, each as a message of its own. The program \
                      around you runs them, not you:\n\
                      /cost - shows today's spending\n\
                      /forget - erases this conversation for good\n\
                      /memory - lists the facts you know about them, and how to erase one or all\n\
+                     /tasks - lists the reminders to come, and how to cancel one\n\
                      /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
                      its replies back here\n\
                      There are no other commands. You also answer the contacts saved on the bot's phone, \
                      each in a separate conversation that you cannot see from here.";
+            text += &self.task_instructions()?;
         }
         if let Person::Contact { name, .. } = person {
             text += &format!(
                 "\n\nYou are not talking to your owner now, but to {name}, one of their saved contacts. \
                  If asked, say you are your owner's AI assistant. You know nothing private about your \
-                 owner, and you must not promise or decide anything on their behalf."
+                 owner, and you must not promise or decide anything on their behalf. You never write \
+                 first and cannot set reminders for them."
             );
             if self.trusts(person) {
                 text += "\n\nThey may send one command, as a message of its own: /instinct <task>. The \
@@ -224,11 +302,10 @@ impl<M: Model> Harness<M> {
              something that will still matter in later conversations, save it with remember: who \
              they are, their people, work, tastes, projects, appointments, and how they want you \
              to answer. Do it in silence: never write that you noted, saved or will remember \
-             something, unless they asked you to. Just answer what they said, as a friend would. When they correct you or something changed, replace the old fact. Save \
-             only what they said, never a guess, and nothing of passing interest. Never save \
+             something, unless they asked you to. Just answer what they said, as a friend would. \
+             When they correct you or something changed, replace the old fact. Save only what they said, never a guess, and nothing of passing interest. Never save \
              passwords, codes, card or document numbers, even if asked. You see only the latest \
-             messages here: for anything older, use search_memory before saying you do not know. \
-             You can keep dates and answer about them, but you cannot warn anyone when they come.",
+             messages here: for anything older, use search_memory before saying you do not know.",
         );
         let facts = self.known_facts(person)?;
         if !facts.is_empty() {
@@ -341,6 +418,7 @@ pub(crate) mod tests {
         Harness {
             model,
             memory: Memory::open(path).unwrap(),
+            tasks: Tasks::open(path, "-03:00").unwrap(),
             system_prompt: "system prompt".into(),
             model_name: "fake-model".into(),
             utc_offset: "-03:00".into(),
@@ -577,6 +655,49 @@ pub(crate) mod tests {
         assert_eq!(h.memory.facts(&ana).unwrap().len(), 1);
         assert!(h.model.calls.borrow().is_empty());
         let denied = h.handle(&ana, "/memory").await.unwrap();
+        assert!(denied.contains("Only my owner"));
+    }
+
+    #[tokio::test]
+    async fn owner_sets_a_reminder_and_sees_it() {
+        let when = "2999-01-01 10:00";
+        let far = call("remind_me", json!({ "when": when, "text": "a" }));
+        let mut h = harness(":memory:", asking(&[far]), 1.0);
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        // The model reads why it was refused.
+        let result = h.model.calls.borrow()[1].last().unwrap().content.clone();
+        assert!(result.starts_with("Error"), "{result}");
+
+        let day = 24 * 60 * 60;
+        let now = unix_now().unwrap();
+        let soon = h.tasks.local(now + day).unwrap();
+        let ask = call(
+            "remind_me",
+            json!({ "when": soon, "text": "Call mom", "repeat": "" }),
+        );
+        h.model.asks.borrow_mut().push_back(ask);
+        h.handle(&Person::Owner, "remind me").await.unwrap();
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        h.handle(&contact("1", "Ana"), "hi").await.unwrap();
+        {
+            let calls = h.model.calls.borrow();
+            let knows = |call: &Vec<Message>| call.iter().any(|m| m.content.contains("Call mom"));
+            assert!(knows(&calls[calls.len() - 2]));
+            assert!(!knows(&calls[calls.len() - 1]));
+        }
+
+        let before = h.model.calls.borrow().len();
+        let list = h.handle(&Person::Owner, "/tasks").await.unwrap();
+        assert!(list.contains("#1") && list.contains("Call mom"), "{list}");
+        let help = h.handle(&Person::Owner, "/tasks what").await.unwrap();
+        assert!(help.contains("/tasks cancel"));
+        let none = h.handle(&Person::Owner, "/tasks cancel 9").await.unwrap();
+        assert!(none.contains("no task"));
+        h.handle(&Person::Owner, "/tasks cancel #1").await.unwrap();
+        let list = h.handle(&Person::Owner, "/tasks").await.unwrap();
+        assert!(!list.contains("Call mom"));
+        assert_eq!(h.model.calls.borrow().len(), before);
+        let denied = h.handle(&contact("1", "Ana"), "/tasks").await.unwrap();
         assert!(denied.contains("Only my owner"));
     }
 

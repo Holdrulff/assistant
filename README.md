@@ -38,7 +38,17 @@ The bot remembers in three ways, all in its own SQLite database:
 - **Facts:** short notes about the person, such as work, family, appointments and how they like to be answered. The model saves them by itself, without saying so, and sees them in every conversation. When something changes, the new fact takes the place of the old one.
 - **Search:** the model can look through every older message. It matches words, not meaning.
 
-Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to DeepSeek. It keeps dates, but does not warn you when they come.
+Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to DeepSeek. To be warned about a date, ask for a reminder.
+
+### Reminders
+
+Ask in your own words: "remind me tomorrow at 9 to call the dentist", "every weekday at 7...". Only you can, not your contacts.
+
+- It can repeat every day, every weekday, every week or every month.
+- It may arrive a few minutes late, because the bot does one thing at a time and respects the send limits.
+- If the bot was off, it sends the reminder when it comes back and says for when it was.
+- If a send fails or is cut, it tries once more and says you may have received it before.
+- Sending one does not call the model, so it costs nothing.
 
 ### Commands
 
@@ -50,6 +60,8 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | `/forget` | Erases your conversation with the bot, but not the facts (this cannot be undone) |
 | `/memory` | Lists the facts the bot knows about you |
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
+| `/tasks` | Lists the reminders to come |
+| `/tasks cancel <number>` | Cancels one |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
 `/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
@@ -109,6 +121,7 @@ docker build --target test --progress plain .
 | `src/llm.rs` | Talks to DeepSeek |
 | `src/memory.rs` | Messages and spending in SQLite |
 | `src/memory/facts.rs` | Facts about each person, and search |
+| `src/tasks.rs` | Reminders and when they are due |
 | `src/tools.rs` | What the model may ask the program to do |
 | `src/config.rs` | Reads the settings from the environment |
 
@@ -131,7 +144,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
 - Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
-- The model's only tools are the ones for memory: it does not decide by itself to call Instinct.
+- The model's only tools are memory and reminders: it does not decide by itself to call Instinct.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.
 - The database and the WhatsApp link are stored unencrypted in the Docker volume.

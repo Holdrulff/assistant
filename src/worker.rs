@@ -9,6 +9,7 @@ use crate::harness::{Command, Harness};
 use crate::inbox::{Inbox, Incoming, State};
 use crate::llm::Model;
 use crate::pacer::Pacer;
+use crate::tasks::{Task, unix_now};
 
 const APOLOGY: &str = "I could not answer now. Try again in a little while.";
 
@@ -21,6 +22,9 @@ const EXTRA_DELAY: Duration = Duration::from_secs(5);
 
 /// How many times to wait for a person who keeps writing.
 const MAX_WAITS: u32 = 4;
+
+/// How often to look for a reminder that is due.
+const MAX_NAP: Duration = Duration::from_secs(60);
 
 /// Where answers go. WhatsApp in real life, a fake one in tests.
 pub trait Channel {
@@ -48,11 +52,16 @@ impl<M: Model, C: Channel> Worker<M, C> {
         self.recover()?;
         loop {
             while self.step().await? {}
-            wake.notified().await;
+            // Never longer: a suspended PC stops the timer, so look at the clock again.
+            let _ = tokio::time::timeout(MAX_NAP, wake.notified()).await;
         }
     }
 
     fn recover(&self) -> Result<()> {
+        let cut = self.harness.tasks.recover(unix_now()?)?;
+        if cut > 0 {
+            eprintln!("{cut} interrupted reminder(s): will try once more");
+        }
         let uncertain = self.inbox.fail_interrupted()?;
         if uncertain > 0 {
             eprintln!("{uncertain} interrupted send(s): result unknown, will not repeat");
@@ -60,8 +69,13 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(())
     }
 
-    /// Answers one person. Returns false when the inbox is empty.
+    /// Sends one reminder or answers one person. Returns false when there is nothing to do.
     async fn step(&mut self) -> Result<bool> {
+        if let Some(task) = self.harness.tasks.due(unix_now()?)? {
+            self.remind(&task).await?;
+            self.check_failures()?;
+            return Ok(true);
+        }
         let Some(first) = self.inbox.next_pending()? else {
             return Ok(false);
         };
@@ -77,6 +91,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         self.channel.ready().await;
         self.set_state(&batch, State::Sending)?;
         let mut state = State::Completed;
+        let mut lost = Vec::new();
         for (index, (chat, text)) in sends.iter().enumerate() {
             if index > 0 {
                 self.pause().await?;
@@ -84,13 +99,53 @@ impl<M: Model, C: Channel> Worker<M, C> {
             }
             if !self.deliver(chat, text).await? {
                 state = State::Failed;
+                lost.push((chat, text));
             }
         }
         self.set_state(&batch, state)?;
+        self.check_failures()?;
+        if let Some(asker) = self.asker(&first)? {
+            for (_, text) in lost.into_iter().filter(|(chat, _)| **chat != asker) {
+                self.pause().await?;
+                self.channel.ready().await;
+                let notice =
+                    format!("This may not have arrived, and I will not send it again: {text}");
+                self.deliver(&asker, &notice).await?;
+            }
+        }
+        self.check_failures()?;
+        Ok(true)
+    }
+
+    fn check_failures(&self) -> Result<()> {
         if self.failures >= MAX_FAILURES {
             bail!("{MAX_FAILURES} sends failed in a row: stopped to protect the number");
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Who should hear about a failed send. Instinct's replies are the owner's business.
+    fn asker(&self, first: &Incoming) -> Result<Option<String>> {
+        if first.person.is_instinct() {
+            return self.inbox.owner_chat();
+        }
+        Ok(Some(first.chat.clone()))
+    }
+
+    async fn remind(&mut self, task: &Task) -> Result<()> {
+        self.pause().await?;
+        self.channel.ready().await;
+        let text = self.harness.tasks.message(task, unix_now()?)?;
+        self.harness.tasks.start(task)?;
+        let sent = match self.inbox.owner_chat()? {
+            Some(chat) => self.deliver(&chat, &text).await?,
+            None => false,
+        };
+        if sent {
+            self.harness.tasks.sent(task, unix_now()?)
+        } else {
+            self.harness.tasks.failed(task, unix_now()?)
+        }
     }
 
     /// Sends once and returns whether it worked. A failure does not stop the other sends.
@@ -230,24 +285,21 @@ fn human_delay(nanos: u32) -> Duration {
     MIN_DELAY + EXTRA_DELAY.mul_f64(f64::from(nanos) / 1e9)
 }
 
-fn unix_now() -> Result<i64> {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    Ok(i64::try_from(elapsed.as_secs())?)
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::rc::Rc;
 
     use super::*;
     use crate::contacts::tests::contact;
     use crate::harness::tests::{FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from};
     use crate::pacer::tests::pacer;
+    use crate::tasks::Tasks;
 
     #[derive(Default)]
     struct FakeChannel {
-        sent: RefCell<Vec<(String, String)>>,
+        sent: Rc<RefCell<Vec<(String, String)>>>,
         fail: bool,
         /// One chat that cannot be reached.
         broken_chat: &'static str,
@@ -430,6 +482,111 @@ mod tests {
             [("chat".into(), "Only my owner can use that command.".into())]
         );
         assert!(w.harness.model.calls.borrow().is_empty());
+    }
+
+    /// A reminder that is due since `minutes` ago.
+    fn overdue(w: &Worker<FakeModel, FakeChannel>, repeat: &str, minutes: i64) {
+        let at = unix_now().unwrap() - minutes * 60;
+        let when = w.harness.tasks.local(at).unwrap();
+        w.harness.tasks.add(&when, "call mom", repeat, at).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reminder_goes_out_alone_and_once() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        overdue(&w, "none", 0);
+        drain(&mut w).await;
+        assert_eq!(sent(&w), pairs(&[("owner", "⏰ call mom")]));
+        drain(&mut w).await;
+        assert!(sent(&w).is_empty());
+        assert!(w.harness.model.calls.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reminder_wakes_the_bot_without_a_message() {
+        let w = ready_worker(FakeChannel::default()).await;
+        overdue(&w, "none", 0);
+        let channel = w.channel.sent.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(60), w.run(Arc::default())).await;
+        assert_eq!(channel.borrow().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sleeping_bot_looks_at_the_clock_every_minute() {
+        let file = TempDb::new("clock");
+        let mut w = ready_worker(FakeChannel::default()).await;
+        w.harness.tasks = Tasks::open(&file.0, "-03:00").unwrap();
+        let tasks = Tasks::open(&file.0, "-03:00").unwrap();
+        let sent = w.channel.sent.clone();
+        let add_later = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let now = unix_now().unwrap();
+            let when = tasks.local(now).unwrap();
+            tasks.add(&when, "late riser", "none", now).unwrap();
+            tokio::time::sleep(Duration::from_secs(90)).await;
+        };
+        tokio::select! {
+            _ = w.run(Arc::default()) => panic!("stopped"),
+            () = add_later => {}
+        }
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reminder_waits_for_the_send_limit() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        w.pacer = pacer(":memory:", 1, 100);
+        w.pacer.record(unix_now().unwrap()).unwrap();
+        overdue(&w, "none", 0);
+        let start = tokio::time::Instant::now();
+        drain(&mut w).await;
+        assert!(start.elapsed() > Duration::from_secs(3_000));
+        assert_eq!(sent(&w).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reminder_is_tried_again_later_and_not_at_once() {
+        let mut w = ready_worker(FakeChannel {
+            broken_chat: "owner",
+            ..Default::default()
+        })
+        .await;
+        w.failures = 0;
+        overdue(&w, "none", 0);
+        drain(&mut w).await;
+        assert_eq!(sent(&w).len(), 1);
+        let later = unix_now().unwrap() + 400;
+        let waiting = w.harness.tasks.due(later).unwrap().unwrap();
+        assert!(waiting.uncertain);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_asked_hears_that_instinct_may_not_have_got_it() {
+        for (who, chat) in [(Person::Owner, "owner"), (bia(), "bia")] {
+            let mut w = ready_worker(FakeChannel {
+                broken_chat: "2@s.whatsapp.net",
+                ..Default::default()
+            })
+            .await;
+            says(&mut w, who, chat, "/instinct pay the bill").await;
+            let sent = sent(&w);
+            let tried = sent.iter().filter(|(to, _)| to == "2@s.whatsapp.net");
+            assert_eq!(tried.count(), 1);
+            let (to, text) = sent.last().unwrap();
+            assert_eq!(to, chat);
+            assert!(text.contains("may not") && text.contains("pay the bill"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_with_the_person_who_asked_has_nobody_else_to_tell() {
+        let mut w = ready_worker(FakeChannel {
+            broken_chat: "bia",
+            ..Default::default()
+        })
+        .await;
+        says(&mut w, bia(), "bia", "hi").await;
+        assert_eq!(sent(&w).len(), 1);
     }
 
     /// Someone sends `text` from a chat of their own, and the bot handles it.

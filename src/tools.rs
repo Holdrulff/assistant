@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 use crate::contacts::Person;
 use crate::llm::ToolCall;
 use crate::memory::{Memory, NewFact};
+use crate::tasks::{Tasks, unix_now};
 
 /// What the model may ask for, in the format the API expects.
-pub fn definitions() -> Value {
+pub fn definitions(person: &Person) -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({ "type": "function", "function": {
             "name": name,
@@ -20,7 +21,7 @@ pub fn definitions() -> Value {
             },
         }})
     };
-    json!([
+    let mut tools = vec![
         tool(
             "remember",
             "Save one lasting fact about the person you are talking to, to know it in every \
@@ -48,13 +49,13 @@ pub fn definitions() -> Value {
                     "description": "Number of the known fact that is no longer true.",
                 },
             }),
-            json!(["kind", "text"])
+            json!(["kind", "text"]),
         ),
         tool(
             "forget_fact",
             "Erase a known fact for good. Only when the person asks you to forget it.",
             json!({ "id": { "type": "integer", "description": "The fact's number." } }),
-            json!(["id"])
+            json!(["id"]),
         ),
         tool(
             "search_memory",
@@ -62,9 +63,41 @@ pub fn definitions() -> Value {
              changed. Use it before saying you do not know or do not remember something they \
              told you. It matches words, not meaning: give several, with synonyms.",
             json!({ "query": { "type": "string", "description": "Words to look for." } }),
-            json!(["query"])
+            json!(["query"]),
         ),
-    ])
+    ];
+    if *person == Person::Owner {
+        tools.push(tool(
+            "remind_me",
+            "Set a reminder: at that time the program writes the text to your owner. Use it when \
+             they ask to be reminded or warned. The answer says the day it was set for: check it \
+             against what they asked.",
+            json!({
+                "when": {
+                    "type": "string",
+                    "description": "Local date and time, YYYY-MM-DD HH:MM. For one that repeats, \
+                                    the first time.",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "What to remind them of, in their language, as they should read \
+                                    it then. No words like today or tomorrow.",
+                },
+                "repeat": {
+                    "type": "string",
+                    "enum": ["none", "daily", "weekdays", "weekly", "monthly"],
+                },
+            }),
+            json!(["when", "text"]),
+        ));
+        tools.push(tool(
+            "cancel_task",
+            "Cancel a reminder. To change one, cancel it and set another.",
+            json!({ "id": { "type": "integer", "description": "The reminder's number." } }),
+            json!(["id"]),
+        ));
+    }
+    Value::Array(tools)
 }
 
 #[derive(Deserialize)]
@@ -76,8 +109,15 @@ struct Remember {
 }
 
 #[derive(Deserialize)]
-struct ForgetFact {
+struct Number {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct RemindMe {
+    when: String,
+    text: String,
+    repeat: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -87,12 +127,20 @@ struct Search {
 
 /// Runs a tool and returns what the model should read. The person comes from the harness,
 /// never from the model. A mistake goes back as text, so the model can try again.
-pub fn run(memory: &mut Memory, person: &Person, utc_offset: &str, call: &ToolCall) -> String {
-    try_run(memory, person, utc_offset, call).unwrap_or_else(|error| format!("Error: {error:#}"))
+pub fn run(
+    memory: &mut Memory,
+    tasks: &Tasks,
+    person: &Person,
+    utc_offset: &str,
+    call: &ToolCall,
+) -> String {
+    try_run(memory, tasks, person, utc_offset, call)
+        .unwrap_or_else(|error| format!("Error: {error:#}"))
 }
 
 fn try_run(
     memory: &mut Memory,
+    tasks: &Tasks,
     person: &Person,
     utc_offset: &str,
     call: &ToolCall,
@@ -110,7 +158,7 @@ fn try_run(
             Ok(format!("Saved as #{id}."))
         }
         "forget_fact" => {
-            let ForgetFact { id } = arguments(call)?;
+            let Number { id } = arguments(call)?;
             if !memory.forget_fact(person, id)? {
                 bail!("there is no fact #{id}");
             }
@@ -123,6 +171,21 @@ fn try_run(
                 return Ok("Nothing found. Try other words once, then say you do not know.".into());
             }
             Ok(found.join("\n"))
+        }
+        // Contacts do not get these, but a model can ask for a tool it was not given.
+        "remind_me" if *person == Person::Owner => {
+            let asked: RemindMe = arguments(call)?;
+            let repeat = asked.repeat.filter(|repeat| !repeat.is_empty());
+            let repeat = repeat.as_deref().unwrap_or("none");
+            let task = tasks.add(&asked.when, &asked.text, repeat, unix_now()?)?;
+            Ok(format!("Set: {}", tasks.describe(&task)?))
+        }
+        "cancel_task" if *person == Person::Owner => {
+            let Number { id } = arguments(call)?;
+            if !tasks.cancel(id)? {
+                bail!("there is no task #{id} to cancel");
+            }
+            Ok("Cancelled.".into())
         }
         other => bail!("no such tool: {other}"),
     }
@@ -137,6 +200,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::contacts::tests::contact;
     use crate::llm::FunctionCall;
+    use crate::tasks::tests::tasks;
 
     pub fn call(name: &str, arguments: Value) -> ToolCall {
         ToolCall {
@@ -150,7 +214,8 @@ pub(crate) mod tests {
     }
 
     fn ask(memory: &mut Memory, name: &str, arguments: Value) -> String {
-        run(memory, &Person::Owner, "-03:00", &call(name, arguments))
+        let call = call(name, arguments);
+        run(memory, &tasks(), &Person::Owner, "-03:00", &call)
     }
 
     #[test]
@@ -172,7 +237,7 @@ pub(crate) mod tests {
         let mut broken = call("remember", json!({}));
         broken.function.arguments = "{\"kind\": \"prof".into();
         let zone = "-03:00";
-        assert!(run(&mut m, &Person::Owner, zone, &broken).starts_with("Error"));
+        assert!(run(&mut m, &tasks(), &Person::Owner, zone, &broken).starts_with("Error"));
         assert!(ask(&mut m, "delete_everything", json!({})).starts_with("Error"));
         assert!(ask(&mut m, "forget_fact", json!({ "id": 9 })).starts_with("Error"));
         let bad = json!({ "kind": "event", "text": "Trip", "due": "soon" });
@@ -192,15 +257,33 @@ pub(crate) mod tests {
             "search_memory",
             json!({ "query": "secret", "person": "owner" }),
         );
-        assert!(!run(&mut m, &ana, "-03:00", &sneaky).contains("owner secret"));
+        assert!(!run(&mut m, &tasks(), &ana, "-03:00", &sneaky).contains("owner secret"));
+    }
+
+    #[test]
+    fn contacts_neither_see_nor_reach_reminders() {
+        let ana = contact("5511911112222", "Ana");
+        let seen = definitions(&ana).to_string();
+        assert!(!seen.contains("remind_me") && !seen.contains("cancel_task"));
+        let (mut m, t) = (Memory::open(":memory:").unwrap(), tasks());
+        let soon = t.local(unix_now().unwrap() + 3_600).unwrap();
+        let ask = call("remind_me", json!({ "when": soon, "text": "a" }));
+        assert!(run(&mut m, &t, &ana, "-03:00", &ask).starts_with("Error"));
+        assert!(t.active().unwrap().is_empty());
+        assert!(!run(&mut m, &t, &Person::Owner, "-03:00", &ask).starts_with("Error"));
+        let cancel = call("cancel_task", json!({ "id": 1 }));
+        assert!(run(&mut m, &t, &ana, "-03:00", &cancel).starts_with("Error"));
+        assert_eq!(t.active().unwrap().len(), 1);
+        assert!(!run(&mut m, &t, &Person::Owner, "-03:00", &cancel).starts_with("Error"));
+        assert!(t.active().unwrap().is_empty());
     }
 
     #[test]
     fn every_defined_tool_exists() {
         let mut m = Memory::open(":memory:").unwrap();
-        let tools = definitions();
+        let tools = definitions(&Person::Owner);
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         for tool in tools {
             let name = tool["function"]["name"].as_str().unwrap();
             assert!(
