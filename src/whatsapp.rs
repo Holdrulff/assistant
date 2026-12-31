@@ -17,6 +17,7 @@ use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePoli
 use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
 use crate::harness::Harness;
 use crate::inbox::{Inbox, Incoming};
+use crate::instinct;
 use crate::llm::Model;
 use crate::pacer::Pacer;
 use crate::worker::{Channel, Worker};
@@ -356,7 +357,11 @@ fn identify(phone: &str, owner: &Owner, contacts: &Contacts) -> Result<Option<Pe
 /// Decides whether a known person's message enters the inbox.
 fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
     let source = &item.info.source;
-    let text = item.message.text_content()?;
+    let text = if person.is_instinct() {
+        instinct::describe(&item.message)?
+    } else {
+        item.message.text_content()?.to_string()
+    };
     if !is_direct(source) || text.trim().is_empty() {
         return None;
     }
@@ -369,7 +374,7 @@ fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
         id,
         person,
         chat: source.chat.to_non_ad_string(),
-        text: text.into(),
+        text,
     })
 }
 
@@ -470,6 +475,25 @@ mod tests {
 
         update_contacts(&book, &rename(" ")).unwrap();
         assert!(book.is_empty().unwrap());
+    }
+
+    #[test]
+    fn only_instinct_may_send_what_is_not_text() {
+        let mut photo = whatsapp_rust::waproto::whatsapp::message::ImageMessage::default();
+        photo.mimetype = Some("image/jpeg".into());
+        let mut image = Message::default();
+        image.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(photo);
+        let info = MessageInfo {
+            source: direct(Jid::pn("14155550100")),
+            ..Default::default()
+        };
+        let item = InboundMessage::builder()
+            .message(Arc::new(image))
+            .info(Arc::new(info))
+            .build();
+        let from = |name| accept(&item, contact("14155550100", name));
+        assert!(from("Instinct").unwrap().text.contains("[image"));
+        assert_eq!(from("Ana"), None);
     }
 
     #[test]

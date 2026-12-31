@@ -40,7 +40,7 @@ Only you can use them, and only as a message of their own.
 | `/forget` | Erases your conversation with the bot (this cannot be undone) |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
-`/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
+`/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
 
 Ctrl+C stops it. To run it in the background, use `docker compose up -d`; to see what is going on, `docker compose logs -f`.
 
@@ -90,6 +90,7 @@ docker build --target test --progress plain .
 | `src/pacer.rs` | Send limits per hour and per day |
 | `src/terminal.rs` | Chat without WhatsApp |
 | `src/contacts.rs` | Copy of the phone's address book: who may get answers |
+| `src/instinct.rs` | Turns anything Instinct sends into text for the owner |
 | `src/harness.rs` | Joins memory, model, commands and spending cap |
 | `src/llm.rs` | Talks to DeepSeek |
 | `src/memory.rs` | Messages and spending in SQLite |
@@ -113,7 +114,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 ## Current limits
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
-- Text messages only, including from Instinct. Audio, images and files are ignored.
+- Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
 - No tools yet: the bot does not decide by itself to call Instinct.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.

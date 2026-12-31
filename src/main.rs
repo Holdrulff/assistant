@@ -2,6 +2,7 @@ mod config;
 mod contacts;
 mod harness;
 mod inbox;
+mod instinct;
 mod llm;
 mod memory;
 mod pacer;
