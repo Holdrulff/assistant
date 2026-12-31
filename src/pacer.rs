@@ -3,7 +3,6 @@ use std::num::NonZeroU32;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-const MIN_GAP: i64 = 3;
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
 
@@ -27,11 +26,7 @@ impl Pacer {
 
     /// Seconds to wait before the next send. `now` is a Unix time in seconds.
     pub fn wait(&self, now: i64) -> Result<u64> {
-        let rules = [
-            (1, MIN_GAP),
-            (self.per_hour.get(), HOUR),
-            (self.per_day.get(), DAY),
-        ];
+        let rules = [(self.per_hour.get(), HOUR), (self.per_day.get(), DAY)];
         let mut longest = 0;
         for (limit, window) in rules {
             if let Some(at) = self.nth_latest(limit)? {
@@ -76,14 +71,6 @@ pub(crate) mod tests {
     #[test]
     fn first_send_is_immediate() {
         assert_eq!(pacer(":memory:", 5, 5).wait(1_000_000).unwrap(), 0);
-    }
-
-    #[test]
-    fn sends_keep_a_minimum_gap() {
-        let p = pacer(":memory:", 5, 5);
-        p.record(1_000_000).unwrap();
-        assert_eq!(p.wait(1_000_001).unwrap(), 2);
-        assert_eq!(p.wait(1_000_003).unwrap(), 0);
     }
 
     #[test]

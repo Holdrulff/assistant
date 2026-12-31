@@ -14,6 +14,10 @@ const APOLOGY: &str = "Não consegui responder agora. Tente de novo daqui a pouc
 /// Insisting while WhatsApp refuses messages is what turns a restriction into a ban.
 const MAX_FAILURES: u32 = 3;
 
+/// A person takes a while to read and type. The real delay varies up to `EXTRA_DELAY` more.
+const MIN_DELAY: Duration = Duration::from_secs(10);
+const EXTRA_DELAY: Duration = Duration::from_secs(5);
+
 /// Where answers go. WhatsApp in real life, a fake one in tests.
 pub trait Channel {
     /// Waits until sending is possible.
@@ -87,7 +91,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(true)
     }
 
-    /// Waits until the send limits allow one more message.
+    /// Waits like a person would, or longer if the send limits ask for it.
     async fn pause(&self) -> Result<()> {
         let seconds = self.pacer.wait(unix_now()?)?;
         if seconds > 60 {
@@ -96,9 +100,17 @@ impl<M: Model, C: Channel> Worker<M, C> {
                 seconds.div_ceil(60)
             );
         }
-        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        let delay = Duration::from_secs(seconds).max(human_delay()?);
+        tokio::time::sleep(delay).await;
         Ok(())
     }
+}
+
+fn human_delay() -> Result<Duration> {
+    // The clock's fraction of a second is random enough here.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let fraction = f64::from(now.subsec_nanos()) / 1e9;
+    Ok(MIN_DELAY + EXTRA_DELAY.mul_f64(fraction))
 }
 
 fn unix_now() -> Result<i64> {
@@ -170,6 +182,16 @@ mod tests {
         let calls = w.harness.model.calls.borrow();
         assert_eq!(calls[0].last().unwrap().content, "texto b");
         assert_eq!(w.inbox.state("a"), "completed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_ten_to_fifteen_seconds_to_answer() {
+        let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
+        w.inbox.add(&message("a")).unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(w.step().await.unwrap());
+        let seconds = start.elapsed().as_secs_f64();
+        assert!((10.0..15.1).contains(&seconds), "{seconds}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -39,7 +39,7 @@ docker compose down -v
 Nada garante que o número não será banido: a biblioteca não é oficial. O bot reduz o risco assim:
 
 - Só responde a você, nunca começa conversa, ignora grupos e status.
-- Espera pelo menos 3 s entre envios, com teto de 60 por hora e 300 por dia (`MAX_SENDS_PER_HOUR`, `MAX_SENDS_PER_DAY`). Acima disso a resposta espera, não se perde. Os números são escolha nossa: o WhatsApp não publica os dele.
+- Espera de 10 a 15 s antes de cada resposta, com teto de 60 por hora e 300 por dia (`MAX_SENDS_PER_HOUR`, `MAX_SENDS_PER_DAY`). Acima disso a resposta espera, não se perde. Os números são escolha nossa: o WhatsApp não publica os dele.
 - Não repete envio que falhou e para depois de 3 falhas seguidas.
 - Para na hora se o WhatsApp avisar de ban, restrição, recusa 463 ou sessão duplicada. **Não ligue de novo sem olhar o WhatsApp no celular do bot**: insistir piora.
 
