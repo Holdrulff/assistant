@@ -6,7 +6,7 @@ Replaces [v0.1](PERSONAL_HARNESS_SPEC.v0.1.md) (Python, Cloud API, tunnel).
 
 A personal assistant I talk to over WhatsApp, with persistent memory and, later, tools: internet, documents, GitHub and writing code in a workspace of its own.
 
-- It talks to me and to the contacts saved on its phone. It uses **my other number**; I write from my main one, and only I can give it commands.
+- It talks to me and to the contacts saved on its phone. It uses **my other number**; I write from my main one, and only I can give it commands, except `/instinct`, which I can open to numbers I trust.
 - It does not read my personal conversations. The main number is never linked to the harness.
 - Side goal: learn Rust. Small stages matter more than speed.
 
@@ -52,7 +52,8 @@ Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's ap
 ### Messages
 - Answer only direct messages from my number and from saved contacts. Ignore groups, status updates and any other sender before they reach the model.
 - Keep each person's conversation apart. Limit how much contacts can write and spend.
-- `/instinct <task>`, only from me, goes to the Instinct assistant. Its replies come to me and never to the model.
+- `/instinct <task>`, from me or from a number I trust, goes to the Instinct assistant. I get a copy of every task and reply. Replies never go to the model.
+- Trust comes from the phone number, never from what someone writes.
 - Save each received message with a unique ID before processing it. A repeated message does not produce another answer.
 - States `pending`, `sending`, `completed`, `failed`. Pending messages are resumed on restart; a `sending` found on restart becomes `failed`, because the result is unknown.
 - Process one person at a time, joining messages sent in a row.

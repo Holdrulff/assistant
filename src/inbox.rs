@@ -56,6 +56,13 @@ impl Inbox {
         // WAL lets the receiver write while the worker uses its own connection.
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS instinct_task (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 person TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 chat TEXT NOT NULL,
+                 at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+             );
              CREATE TABLE IF NOT EXISTS inbox (
                  seq INTEGER PRIMARY KEY,
                  id TEXT NOT NULL UNIQUE,
@@ -116,6 +123,27 @@ impl Inbox {
         let found = self
             .db
             .query_row(sql, [Person::Owner.key()], |row| row.get(0));
+        Ok(found.optional()?)
+    }
+
+    /// Remembers who gave Instinct its latest task, to know who waits for the reply.
+    pub fn save_task(&self, person: &Person, chat: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO instinct_task (id, person, name, chat) VALUES (1, ?1, ?2, ?3)",
+            [person.key(), person.name(), chat],
+        )?;
+        Ok(())
+    }
+
+    /// Who gave the latest task and from which chat, unless it is too old to be the one
+    /// Instinct is answering.
+    pub fn recent_task(&self) -> Result<Option<(Person, String)>> {
+        let sql = "SELECT person, name, chat FROM instinct_task
+                   WHERE at > DATETIME('now', '-30 minutes')";
+        let found = self.db.query_row(sql, [], |row| {
+            let person = Person::from_columns(row.get(0)?, row.get(1)?);
+            Ok((person, row.get(2)?))
+        });
         Ok(found.optional()?)
     }
 
@@ -266,6 +294,12 @@ pub(crate) mod tests {
         pub fn text(&self, id: &str) -> String {
             let sql = "SELECT text FROM inbox WHERE id = ?1";
             self.db.query_row(sql, [id], |row| row.get(0)).unwrap()
+        }
+
+        pub fn age_task(&self, minutes: u32) {
+            let sql = "UPDATE instinct_task SET at = DATETIME('now', ?1)";
+            let ago = format!("-{minutes} minutes");
+            self.db.execute(sql, [ago]).unwrap();
         }
 
         pub fn count(&self) -> u32 {

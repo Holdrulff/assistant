@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use tokio::sync::Notify;
 
-use crate::contacts::Contacts;
+use crate::contacts::{Contacts, Person};
 use crate::harness::{Command, Harness};
 use crate::inbox::{Inbox, Incoming, State};
 use crate::llm::Model;
@@ -68,29 +68,40 @@ impl<M: Model, C: Channel> Worker<M, C> {
         // Still pending until the send starts, so a crash here just redoes the work.
         let batch = self.collect(&first).await?;
         self.channel.ready().await;
-        let Some((chat, text)) = self.answer(&first, &batch).await? else {
+        let sends = self.answer(&first, &batch).await?;
+        if sends.is_empty() {
             self.set_state(&batch, State::Completed)?;
             return Ok(true);
-        };
+        }
 
         self.channel.ready().await;
         self.set_state(&batch, State::Sending)?;
-        self.pacer.record(unix_now()?)?;
-        let state = match self.channel.send(&chat, &text).await {
-            Ok(()) => {
-                self.failures = 0;
-                State::Completed
+        let mut state = State::Completed;
+        for (index, (chat, text)) in sends.iter().enumerate() {
+            if index > 0 {
+                self.pause().await?;
+                self.channel.ready().await;
             }
-            Err(error) => {
-                self.failures += 1;
-                eprintln!("failed to send, will not repeat: {error:#}");
-                State::Failed
+            if !self.deliver(chat, text).await? {
+                state = State::Failed;
             }
-        };
+        }
         self.set_state(&batch, state)?;
         if self.failures >= MAX_FAILURES {
             bail!("{MAX_FAILURES} sends failed in a row: stopped to protect the number");
         }
+        Ok(true)
+    }
+
+    /// Sends once and returns whether it worked. A failure does not stop the other sends.
+    async fn deliver(&mut self, chat: &str, text: &str) -> Result<bool> {
+        self.pacer.record(unix_now()?)?;
+        if let Err(error) = self.channel.send(chat, text).await {
+            self.failures += 1;
+            eprintln!("failed to send, will not repeat: {error:#}");
+            return Ok(false);
+        }
+        self.failures = 0;
         Ok(true)
     }
 
@@ -109,38 +120,30 @@ impl<M: Model, C: Channel> Worker<M, C> {
             }
         }
         // A command is handled alone.
-        let command = |m: &Incoming| Command::parse(&m.person, &m.text).is_some();
+        let command = |m: &Incoming| self.harness.command(&m.person, &m.text).is_some();
         if let Some(index) = batch.iter().position(command) {
             batch.truncate(index.max(1));
         }
         Ok(batch)
     }
 
-    /// Decides to which chat to send, and what. `None` means nothing.
+    /// Decides to which chats to send, and what. The owner's copy goes first.
     async fn answer(
         &mut self,
         first: &Incoming,
         batch: &[Incoming],
-    ) -> Result<Option<(String, String)>> {
+    ) -> Result<Vec<(String, String)>> {
         let person = &first.person;
         let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
         let text = texts.join("\n");
         let here = first.chat.clone();
 
         if person.is_instinct() {
-            // Without a chat with the owner there is nobody to tell.
-            let owner = self.inbox.owner_chat()?;
-            return Ok(owner.map(|chat| (chat, format!("Instinct: {text}"))));
+            return self.forward_reply(&text);
         }
-        let command = Command::parse(person, &text);
+        let command = self.harness.command(person, &text);
         if let Some(Command::Instinct(task)) = command {
-            if task.is_empty() {
-                return Ok(Some((here, "Write the task after /instinct.".into())));
-            }
-            return Ok(Some(match self.contacts.instinct()? {
-                Some(instinct) => (format!("{}@s.whatsapp.net", instinct.key()), task),
-                None => (here, "There is no saved contact named Instinct. Save it on the bot's phone, or set INSTINCT_NUMBER.".into()),
-            }));
+            return self.give_task(person, here, task);
         }
         let answer = self.harness.handle(person, &text).await;
         if command == Some(Command::Forget) {
@@ -150,7 +153,53 @@ impl<M: Model, C: Channel> Worker<M, C> {
             eprintln!("failed to answer: {error:#}");
             APOLOGY.into()
         });
-        Ok(Some((here, answer)))
+        Ok(vec![(here, answer)])
+    }
+
+    /// Passes a task to Instinct. The owner sees what others ask for.
+    fn give_task(
+        &self,
+        person: &Person,
+        here: String,
+        task: String,
+    ) -> Result<Vec<(String, String)>> {
+        if task.is_empty() {
+            return Ok(vec![(here, "Write the task after /instinct.".into())]);
+        }
+        let Some(instinct) = self.contacts.instinct()? else {
+            let text = "There is no saved contact named Instinct. Save it on the bot's phone, or set INSTINCT_NUMBER.";
+            return Ok(vec![(here, text.into())]);
+        };
+        let mut sends = Vec::new();
+        if *person != Person::Owner {
+            let Some(owner) = self.inbox.owner_chat()? else {
+                let text = "My owner has to write to me once before I can do that.";
+                return Ok(vec![(here, text.into())]);
+            };
+            sends.push((owner, format!("{} asked Instinct: {task}", person.name())));
+        }
+        self.inbox.save_task(person, &here)?;
+        sends.push((format!("{}@s.whatsapp.net", instinct.key()), task));
+        Ok(sends)
+    }
+
+    /// Everything goes to the owner, and also to a trusted person who has just asked.
+    fn forward_reply(&self, text: &str) -> Result<Vec<(String, String)>> {
+        // Without a chat with the owner there is nobody to tell.
+        let Some(owner) = self.inbox.owner_chat()? else {
+            return Ok(Vec::new());
+        };
+        let reply = format!("Instinct: {text}");
+        let asked = self.inbox.recent_task()?;
+        Ok(
+            match asked.filter(|(person, _)| self.harness.trusts(person)) {
+                Some((person, chat)) => {
+                    let copy = format!("Instinct (also sent to {}): {text}", person.name());
+                    vec![(owner, copy), (chat, reply)]
+                }
+                None => vec![(owner, reply)],
+            },
+        )
     }
 
     fn set_state(&self, batch: &[Incoming], state: State) -> Result<()> {
@@ -192,7 +241,7 @@ mod tests {
 
     use super::*;
     use crate::contacts::tests::contact;
-    use crate::harness::tests::{FakeModel, harness};
+    use crate::harness::tests::{FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from};
     use crate::pacer::tests::pacer;
 
@@ -200,6 +249,8 @@ mod tests {
     struct FakeChannel {
         sent: RefCell<Vec<(String, String)>>,
         fail: bool,
+        /// One chat that cannot be reached.
+        broken_chat: &'static str,
         typing: RefCell<Vec<String>>,
     }
 
@@ -212,7 +263,7 @@ mod tests {
 
         async fn send(&self, chat: &str, text: &str) -> Result<()> {
             self.sent.borrow_mut().push((chat.into(), text.into()));
-            if self.fail {
+            if self.fail || chat == self.broken_chat {
                 bail!("fake send failure");
             }
             Ok(())
@@ -376,8 +427,115 @@ mod tests {
         drain(&mut w).await;
         assert_eq!(
             *w.channel.sent.borrow(),
-            [("chat".into(), "answer 1".into())]
+            [("chat".into(), "Only my owner can use that command.".into())]
         );
+        assert!(w.harness.model.calls.borrow().is_empty());
+    }
+
+    /// Someone sends `text` from a chat of their own, and the bot handles it.
+    async fn says(w: &mut Worker<FakeModel, FakeChannel>, who: Person, chat: &str, text: &str) {
+        let mut m = message_from(who, &format!("{chat} {text}"));
+        (m.chat, m.text) = (chat.into(), text.into());
+        w.inbox.add(&m).unwrap();
+        drain(w).await;
+    }
+
+    /// A worker that knows Instinct and has heard from the owner.
+    async fn ready_worker(channel: FakeChannel) -> Worker<FakeModel, FakeChannel> {
+        let mut w = worker(":memory:", FakeModel::default(), channel);
+        w.contacts.save("x", "2", "Instinct").unwrap();
+        says(&mut w, Person::Owner, "owner", "/cost").await;
+        w.channel.sent.borrow_mut().clear();
+        w
+    }
+
+    fn sent(w: &Worker<FakeModel, FakeChannel>) -> Vec<(String, String)> {
+        w.channel.sent.borrow_mut().drain(..).collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        let own = |(chat, text): &(&str, &str)| (chat.to_string(), text.to_string());
+        expected.iter().map(own).collect()
+    }
+
+    fn bia() -> Person {
+        contact(TRUSTED, "Bia")
+    }
+
+    fn instinct() -> Person {
+        contact("2", "Instinct")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trusted_task_and_reply_are_copied_to_the_owner() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        says(&mut w, bia(), "bia", "/instinct book a table").await;
+        let expected = [
+            ("owner", "Bia asked Instinct: book a table"),
+            ("2@s.whatsapp.net", "book a table"),
+        ];
+        assert_eq!(sent(&w), pairs(&expected));
+        says(&mut w, instinct(), "instinct", "done").await;
+        let expected = [
+            ("owner", "Instinct (also sent to Bia): done"),
+            ("bia", "Instinct: done"),
+        ];
+        assert_eq!(sent(&w), pairs(&expected));
+        assert!(w.harness.model.calls.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_reply_goes_only_to_the_owner() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        says(&mut w, bia(), "bia", "/instinct hi").await;
+        w.inbox.age_task(31);
+        sent(&w);
+        says(&mut w, instinct(), "instinct", "your reminder").await;
+        assert_eq!(sent(&w), pairs(&[("owner", "Instinct: your reminder")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_task_takes_over() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        says(&mut w, bia(), "bia", "/instinct hi").await;
+        says(&mut w, Person::Owner, "owner", "/instinct mine").await;
+        sent(&w);
+        says(&mut w, instinct(), "instinct", "secret").await;
+        assert_eq!(sent(&w), pairs(&[("owner", "Instinct: secret")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn person_no_longer_trusted_gets_no_reply() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        says(&mut w, bia(), "bia", "/instinct hi").await;
+        w.harness.trusted.clear();
+        sent(&w);
+        says(&mut w, instinct(), "instinct", "done").await;
+        assert_eq!(sent(&w), pairs(&[("owner", "Instinct: done")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_copy_survives_a_broken_chat() {
+        let mut w = ready_worker(FakeChannel {
+            broken_chat: "bia",
+            ..Default::default()
+        })
+        .await;
+        says(&mut w, bia(), "bia", "/instinct hi").await;
+        sent(&w);
+        says(&mut w, instinct(), "instinct", "done").await;
+        assert_eq!(sent(&w)[0].0, "owner");
+        assert_eq!(w.inbox.state("instinct done"), "failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_task_goes_out_behind_the_owners_back() {
+        let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
+        w.contacts.save("x", "2", "Instinct").unwrap();
+        says(&mut w, bia(), "bia", "/instinct pay").await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "bia");
     }
 
     #[tokio::test(start_paused = true)]

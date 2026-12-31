@@ -32,7 +32,7 @@ The bot answers you and **every contact saved on the bot's phone**. It ignores e
 
 ### Commands
 
-Only you can use them, and only as a message of their own.
+Only you can use them, and only as a message of their own. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
 
 | Command | Does |
 |---|---|
@@ -41,6 +41,8 @@ Only you can use them, and only as a message of their own.
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
 `/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
+
+When a trusted contact uses `/instinct`, you get a copy of the task and of every reply. Replies also go to that contact, but only for 30 minutes after their task and until someone else gives a new one. Instinct has a single conversation with the bot, so tasks given at the same time can get mixed up, and something meant for you may reach them within those 30 minutes.
 
 Ctrl+C stops it. To run it in the background, use `docker compose up -d`; to see what is going on, `docker compose logs -f`.
 
