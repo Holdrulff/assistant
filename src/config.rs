@@ -113,6 +113,17 @@ mod tests {
     }
 
     #[test]
+    fn send_limits_can_be_changed() {
+        let config = load(&[
+            ("DEEPSEEK_API_KEY", "k"),
+            ("MAX_SENDS_PER_HOUR", "7"),
+            ("MAX_SENDS_PER_DAY", "8"),
+        ])
+        .unwrap();
+        assert_eq!((config.sends.0.get(), config.sends.1.get()), (7, 8));
+    }
+
+    #[test]
     fn zero_sends_is_an_error() {
         assert!(load(&[("DEEPSEEK_API_KEY", "k"), ("MAX_SENDS_PER_DAY", "0")]).is_err());
     }

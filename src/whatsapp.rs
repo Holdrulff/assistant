@@ -265,8 +265,8 @@ mod tests {
     use std::sync::Arc;
 
     use whatsapp_rust::wacore::types::events::{
-        ConnectFailure, ConnectFailureReason, LoggedOut, ReachoutTimelock, ReachoutTimelockUpdate,
-        ServerAck, StreamReplaced, TempBanReason, TemporaryBan,
+        ClientOutdated, ConnectFailure, ConnectFailureReason, LoggedOut, ReachoutTimelock,
+        ReachoutTimelockUpdate, ServerAck, StreamReplaced, TempBanReason, TemporaryBan,
     };
     use whatsapp_rust::wacore::types::message::MessageInfo;
     use whatsapp_rust::waproto::whatsapp::Message;
@@ -410,6 +410,7 @@ mod tests {
             .reason(ConnectFailureReason::AccountLocked)
             .build();
         for event in [
+            Event::ClientOutdated(ClientOutdated::builder().build()),
             Event::ConnectFailure(refused),
             Event::LoggedOut(Box::new(locked)),
             Event::StreamReplaced(StreamReplaced::builder().build()),

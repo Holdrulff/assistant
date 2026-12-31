@@ -100,17 +100,17 @@ impl<M: Model, C: Channel> Worker<M, C> {
                 seconds.div_ceil(60)
             );
         }
-        let delay = Duration::from_secs(seconds).max(human_delay()?);
+        // The clock's fraction of a second is random enough here.
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let delay = Duration::from_secs(seconds).max(human_delay(clock.subsec_nanos()));
         tokio::time::sleep(delay).await;
         Ok(())
     }
 }
 
-fn human_delay() -> Result<Duration> {
-    // The clock's fraction of a second is random enough here.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let fraction = f64::from(now.subsec_nanos()) / 1e9;
-    Ok(MIN_DELAY + EXTRA_DELAY.mul_f64(fraction))
+/// `nanos` is a fraction of a second: 0 gives the shortest delay.
+fn human_delay(nanos: u32) -> Duration {
+    MIN_DELAY + EXTRA_DELAY.mul_f64(f64::from(nanos) / 1e9)
 }
 
 fn unix_now() -> Result<i64> {
@@ -254,6 +254,28 @@ mod tests {
         // The model was not paid for an answer that cannot go out yet.
         assert_eq!(w.harness.model.calls.borrow().len(), 1);
         assert_eq!(w.inbox.state("b"), "pending");
+    }
+
+    #[test]
+    fn delay_varies() {
+        assert_eq!(human_delay(0), Duration::from_secs(10));
+        assert_eq!(human_delay(500_000_000), Duration::from_millis(12_500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successful_send_clears_earlier_failures() {
+        let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
+        for (id, fail) in [
+            ("a", true),
+            ("b", true),
+            ("c", false),
+            ("d", true),
+            ("e", true),
+        ] {
+            w.channel.fail = fail;
+            w.inbox.add(&message(id)).unwrap();
+            assert!(w.step().await.unwrap());
+        }
     }
 
     #[tokio::test(start_paused = true)]
