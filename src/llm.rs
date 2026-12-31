@@ -32,8 +32,22 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+/// What the model found on the internet.
+pub struct Found {
+    pub text: String,
+    /// Pages the text is based on, according to the API and not to the model.
+    pub sources: Vec<String>,
+    /// Links that were really opened.
+    pub opened: Vec<String>,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
 /// Anything that can answer a conversation. Tests use a fake one.
 pub trait Model {
+    /// Answers using only the internet.
+    async fn search(&self, messages: &[Message]) -> Result<Found>;
+
     /// With `may_call` off, the model has to answer instead of asking for tools.
     async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply>;
 }
@@ -60,27 +74,16 @@ impl DeepSeek {
             max_tokens: config.limits.max_output_tokens,
         })
     }
-}
 
-impl Model for DeepSeek {
-    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply> {
+    async fn ask(&self, body: &Value) -> Result<(Choice, Usage)> {
         let response = self
             .http
             .post(&self.url)
             .bearer_auth(&self.api_key)
-            .json(&json!({
-                "model": self.model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": if may_call { "auto" } else { "none" },
-                "max_tokens": self.max_tokens,
-                "thinking": { "type": "enabled" },
-                "reasoning_effort": self.reasoning_effort,
-            }))
+            .json(body)
             .send()
             .await
             .context("could not reach DeepSeek")?;
-
         let status = response.status();
         if !status.is_success() {
             bail!("DeepSeek answered with error {status}");
@@ -89,11 +92,23 @@ impl Model for DeepSeek {
             .json()
             .await
             .context("unexpected format in the DeepSeek answer")?;
-        let choice = body
-            .choices
-            .into_iter()
-            .next()
-            .context("DeepSeek sent no answer")?;
+        let choice = body.choices.into_iter().next();
+        Ok((choice.context("DeepSeek sent no answer")?, body.usage))
+    }
+}
+
+impl Model for DeepSeek {
+    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply> {
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": if may_call { "auto" } else { "none" },
+            "max_tokens": self.max_tokens,
+            "thinking": { "type": "enabled" },
+            "reasoning_effort": self.reasoning_effort,
+        });
+        let (choice, usage) = self.ask(&body).await?;
         let mut text = choice.message.content.unwrap_or_default();
         let tool_calls = match choice.message.tool_calls {
             Some(calls) if may_call => calls,
@@ -109,8 +124,38 @@ impl Model for DeepSeek {
             text,
             tool_calls,
             reasoning: choice.message.reasoning_content,
-            input_tokens: body.usage.prompt_tokens,
-            output_tokens: body.usage.completion_tokens,
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+        })
+    }
+
+    async fn search(&self, messages: &[Message]) -> Result<Found> {
+        // Thinking is off: with it, one question made nine searches and read 25 times more.
+        let body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": [{ "type": "deepseek_web_search" }, { "type": "deepseek_read_url" }],
+            "max_tokens": self.max_tokens,
+            "thinking": { "type": "disabled" },
+        });
+        let (choice, usage) = self.ask(&body).await?;
+        let text = choice.message.content.unwrap_or_default();
+        if text.trim().is_empty() {
+            bail!("DeepSeek found nothing to say");
+        }
+        let citations = choice.message.annotations.unwrap_or_default().into_iter();
+        let steps = choice.message.server_tool_calls.unwrap_or_default();
+        let opened = steps.into_iter().flat_map(|step| step.calls);
+        let opened = opened.filter(|call| call.status == "completed");
+        Ok(Found {
+            text,
+            sources: citations
+                .filter_map(|citation| Some(citation.url_citation?.url))
+                .collect(),
+            // Only opened links have an address: searches have none.
+            opened: opened.filter_map(|call| call.action.url).collect(),
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
         })
     }
 }
@@ -133,6 +178,34 @@ struct ApiMessage {
     content: Option<String>,
     reasoning_content: Option<String>,
     tool_calls: Option<Vec<ToolCall>>,
+    annotations: Option<Vec<Annotation>>,
+    server_tool_calls: Option<Vec<ServerStep>>,
+}
+
+#[derive(Deserialize)]
+struct Annotation {
+    url_citation: Option<Page>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct ServerStep {
+    calls: Vec<ServerCall>,
+}
+
+#[derive(Deserialize)]
+struct ServerCall {
+    action: Action,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct Action {
+    url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +221,42 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use super::*;
+
+    #[tokio::test]
+    async fn search_sends_only_the_web_tools_and_brings_the_pages() {
+        let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"5.73",
+            "annotations":[{"type":"url_citation","url_citation":{"url":"https://a.com#1","title":"A"}},{"type":"other"}],
+            "server_tool_calls":[{"index":0,"calls":[
+                {"action":{"type":"read_link","url":"https://b.com"},"status":"completed"},
+                {"action":{"type":"read_link","url":"https://c.com"},"status":"failed"},
+                {"action":{"type":"search","queries":["x"]},"status":"completed"}]}]}}],
+            "usage":{"prompt_tokens":9,"completion_tokens":3}}"#;
+        let (model, server) = serve("200 OK", body);
+        let found = model
+            .search(&[Message::new("user", "dollar?")])
+            .await
+            .unwrap();
+        assert_eq!(found.text, "5.73");
+        assert_eq!(found.sources, ["https://a.com#1"]);
+        assert_eq!(found.opened, ["https://b.com"]);
+        assert_eq!((found.input_tokens, found.output_tokens), (9, 3));
+        let request = server.join().unwrap();
+        let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            sent["tools"],
+            json!([{ "type": "deepseek_web_search" }, { "type": "deepseek_read_url" }])
+        );
+        assert_eq!(sent["thinking"]["type"], "disabled");
+        assert_eq!(sent["max_tokens"], 7);
+    }
+
+    #[tokio::test]
+    async fn search_without_text_is_an_error() {
+        let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":""}}],
+            "usage":{"prompt_tokens":9,"completion_tokens":3}}"#;
+        let (model, _server) = serve("200 OK", body);
+        assert!(model.search(&[Message::new("user", "x")]).await.is_err());
+    }
 
     /// Local server that answers one request and hands back what it received.
     fn serve(status: &str, body: &str) -> (DeepSeek, JoinHandle<String>) {

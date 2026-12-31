@@ -9,6 +9,7 @@ mod pacer;
 mod tasks;
 mod terminal;
 mod tools;
+mod web;
 mod whatsapp;
 mod worker;
 

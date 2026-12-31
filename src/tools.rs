@@ -127,7 +127,8 @@ pub fn definitions(person: &Person) -> Value {
                 "task": {
                     "type": "string",
                     "description": "The whole task, in your owner's words. Instinct knows \
-                                    nothing about this conversation.",
+                                    nothing about this conversation. Leave out when and how \
+                                    often: the program takes care of that.",
                 },
                 "when": when,
                 "repeat": {

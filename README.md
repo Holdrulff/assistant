@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml)
 
-A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek, with memory. Current stage: **2, WhatsApp**. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md).
+A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek, with memory. It reads the internet, sends reminders and, after my "yes", writes to my contacts. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md) and [specs](specs).
 
 > It uses an unofficial client. This may break WhatsApp's terms and the number may be suspended. Link a secondary number, never your main one.
 
@@ -50,6 +50,26 @@ Ask in your own words: "remind me tomorrow at 9 to call the dentist", "every wee
 - If a send fails or is cut, it tries once more and says you may have received it before.
 - Sending one does not call the model, so it costs nothing.
 
+For a summary each morning, set `SUMMARY_TIME=07:30` in `.env`. It lists today's tasks and the events the bot remembers for today and tomorrow. With nothing to say, nothing is sent.
+
+### Messages to other people
+
+Only you can ask: "tell Ana I will be late", "tomorrow at 10, tell Ana...", "every Monday at 8, ask Instinct for the week's bills".
+
+1. The bot shows who gets it, when, and the exact text. Nothing was sent yet.
+2. Answer only `yes`, `sim`, `ok`, `pode` or `confirmo`, within 10 minutes. **Anything else cancels it**, also "yes, but at 11".
+
+- The person must be saved on the bot's phone. The message comes from the bot's number and starts with "Message from \<name\>:", with the name in `OWNER_NAME` (`.env`).
+- One person and one request at a time.
+- If the bot was off and more than 15 minutes passed, it does not send, and tells you. A send that failed is never repeated: you are told too.
+- The person can answer, and gets the bot, not you.
+
+### Internet
+
+Ask about today's world, or send a link. The addresses it used come under the answer: they are taken from DeepSeek's search and not from the model's text. **Open them for anything important**: a real source can be old, or be read wrong. Your contacts can use it too, inside their half of the budget.
+
+The pages are read by a separate call that has no memory, no conversation and no tools. So an order hidden in a page has nothing to steal. After reading the internet, the bot can only save or erase facts in your next message, and it only opens links that you wrote.
+
 ### Commands
 
 Only you can use them, and only as a message of their own. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
@@ -60,7 +80,7 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | `/forget` | Erases your conversation with the bot, but not the facts (this cannot be undone) |
 | `/memory` | Lists the facts the bot knows about you |
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
-| `/tasks` | Lists the reminders to come |
+| `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
@@ -86,7 +106,7 @@ docker compose down -v
 
 Nothing guarantees the number will not be banned: the library is not official. The bot lowers the risk like this:
 
-- It answers only you and saved contacts, and ignores groups and status updates. The one message it sends first is a task you give to Instinct.
+- It answers only you and saved contacts, and ignores groups and status updates. It only writes first to send your reminders, a task for Instinct, or a message you confirmed with a "yes".
 - It waits 10 to 15 s before each answer, up to 60 per hour and 300 per day (`MAX_SENDS_PER_HOUR`, `MAX_SENDS_PER_DAY`). Past that, the answer waits; it is not lost. These numbers are our choice: WhatsApp does not publish its own.
 - It does not repeat a failed send, and stops after 3 failures in a row.
 - It stops at once if WhatsApp reports a ban, a restriction, a 463 refusal or a duplicate session. **Do not start it again before checking WhatsApp on the bot's phone**: insisting makes it worse.
@@ -121,8 +141,9 @@ docker build --target test --progress plain .
 | `src/llm.rs` | Talks to DeepSeek |
 | `src/memory.rs` | Messages and spending in SQLite |
 | `src/memory/facts.rs` | Facts about each person, and search |
-| `src/tasks.rs` | Reminders and when they are due |
+| `src/tasks.rs` | Reminders and messages for later, and what waits for a "yes" |
 | `src/tools.rs` | What the model may ask the program to do |
+| `src/web.rs` | The internet: which links may be opened, and which sources to show |
 | `src/config.rs` | Reads the settings from the environment |
 
 Tests are at the end of each file. The memory tests are in `harness.rs`, which uses it for real.
@@ -132,6 +153,8 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 - Default cap: US$ 0.10 per day. The day turns at midnight UTC (9 pm in Brasilia).
 - Before each call, the worst possible cost is reserved; afterwards, it is replaced by the real one. If the call fails, the reservation stays, because DeepSeek may have charged for it.
 - The default prices are the peak ones and ignore the cache discount, so real spending tends to be lower. Check the [current prices](https://api-docs.deepseek.com/quick_start/pricing/).
+
+- An internet search is the exception: its size is only known afterwards. US$ 0.01 is reserved, and one search can go over that. Most questions cost about US$ 0.004 in total; a link that does not open cost 0.011.
 
 ## What happens when something fails
 
@@ -144,7 +167,8 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
 - Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
-- The model's only tools are memory and reminders: it does not decide by itself to call Instinct.
+- DeepSeek can refuse to open some sites, such as social networks. The bot then says it could not read the page.
+- The model may write something about you in a search. It is told not to, but the code cannot check it.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.
 - The database and the WhatsApp link are stored unencrypted in the Docker volume.

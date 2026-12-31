@@ -43,7 +43,7 @@ Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's ap
 
 ## 4. Accepted risks
 
-- `whatsapp-rust` is an unofficial client: it may break WhatsApp's terms and the number may be suspended. Hence a secondary number, no bulk messages and never starting a conversation with other people, except to pass a task of mine to Instinct.
+- `whatsapp-rust` is an unofficial client: it may break WhatsApp's terms and the number may be suspended. Hence a secondary number, no bulk messages and never starting a conversation with other people, except to pass a task of mine to Instinct or a message that I confirmed with a "yes", one person at a time.
 - The library has not reached 1.0 yet and may change.
 - Everything the model reads goes to DeepSeek, including what contacts write. Do not send passwords or sensitive data.
 
