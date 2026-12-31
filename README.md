@@ -91,7 +91,7 @@ docker build --target test --progress plain .
 
 ## Pull requests
 
-`main` only changes through a pull request. On each one, a NVIDIA model reads the diff and leaves a comment (`.github/workflows/review.yml`). It needs the `NVIDIA_API_KEY` secret, can be wrong, and does not block the merge.
+`main` only changes through a pull request. On each one, a NVIDIA model reads the diff and the source, checks its own report in a second pass, and leaves a comment (`.github/review.sh`). It needs the `NVIDIA_API_KEY` secret, can be wrong, and does not block the merge.
 
 ## How the code is split
 
