@@ -59,7 +59,7 @@ ask() {
 } > material.txt
 
 ask "$FIND" material.txt > found.txt
-if grep -qF "$NOTHING" found.txt; then
+if [ "$(cat found.txt)" = "$NOTHING" ]; then
     cp found.txt kept.txt
 else
     { cat material.txt; echo "# Report to check"; cat found.txt; } > to_check.txt

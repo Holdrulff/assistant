@@ -46,6 +46,10 @@ review || fail "should accept a clean review"
 [ "$(cat calls)" = 1 ] || fail "nothing to check should not need a second pass"
 grep -q "No real problems" review.md || fail "a clean review should say so"
 
+answer "No real problems found. But bug A" > answer1
+review || fail "should review a mixed answer"
+[ "$(cat calls)" = 2 ] || fail "a mixed answer still needs the second pass"
+
 answer "bug A" > answer1
 echo 'data: {"choices":[{"delta":{"content":"bug"}}]}' > answer2
 ! review || fail "a cut second pass should fail"
