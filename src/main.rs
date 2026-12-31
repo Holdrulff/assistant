@@ -1,6 +1,8 @@
 mod config;
+mod contacts;
 mod harness;
 mod inbox;
+mod instinct;
 mod llm;
 mod memory;
 mod pacer;
@@ -20,10 +22,16 @@ use whatsapp::Owner;
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let config = Config::from_env()?;
+    let memory = Memory::open(&config.db_path)
+        .with_context(|| format!("could not open the database at {}", config.db_path))?;
+    memory
+        .local_time(&config.utc_offset)
+        .context("invalid value in UTC_OFFSET, use something like -03:00")?;
     let harness = Harness {
         model: DeepSeek::new(&config)?,
-        memory: Memory::open(&config.db_path)
-            .with_context(|| format!("could not open the database at {}", config.db_path))?,
+        memory,
+        model_name: config.model,
+        utc_offset: config.utc_offset,
         system_prompt: config.system_prompt,
         limits: config.limits,
     };
@@ -34,6 +42,7 @@ async fn main() -> Result<()> {
             whatsapp::run(
                 harness,
                 owner,
+                config.instinct_number,
                 &config.db_path,
                 &config.session_path,
                 config.sends,

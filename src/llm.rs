@@ -23,6 +23,7 @@ pub struct DeepSeek {
     url: String,
     api_key: String,
     model: String,
+    reasoning_effort: String,
     max_tokens: u32,
 }
 
@@ -35,6 +36,7 @@ impl DeepSeek {
             url: format!("{}/chat/completions", config.base_url.trim_end_matches('/')),
             api_key: config.api_key.clone(),
             model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
             max_tokens: config.limits.max_output_tokens,
         })
     }
@@ -50,8 +52,8 @@ impl Model for DeepSeek {
                 "model": self.model,
                 "messages": messages,
                 "max_tokens": self.max_tokens,
-                // On by default, and it would eat the small output limit.
-                "thinking": { "type": "disabled" },
+                "thinking": { "type": "enabled" },
+                "reasoning_effort": self.reasoning_effort,
             }))
             .send()
             .await
@@ -143,6 +145,7 @@ mod tests {
             url,
             api_key: "secret-key".into(),
             model: "test-model".into(),
+            reasoning_effort: "low".into(),
             max_tokens: 7,
         };
         (model, server)
@@ -180,7 +183,8 @@ mod tests {
                 "model": "test-model",
                 "messages": [{ "role": "user", "content": "hi" }],
                 "max_tokens": 7,
-                "thinking": { "type": "disabled" },
+                "thinking": { "type": "enabled" },
+                "reasoning_effort": "low",
             })
         );
     }

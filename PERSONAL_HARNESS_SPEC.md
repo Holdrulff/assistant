@@ -6,7 +6,7 @@ Replaces [v0.1](PERSONAL_HARNESS_SPEC.v0.1.md) (Python, Cloud API, tunnel).
 
 A personal assistant I talk to over WhatsApp, with persistent memory and, later, tools: internet, documents, GitHub and writing code in a workspace of its own.
 
-- The conversation is only between me and it. It uses **my other number**; I write from my main one.
+- It talks to me and to the contacts saved on its phone. It uses **my other number**; I write from my main one, and only I can give it commands.
 - It does not read my personal conversations. The main number is never linked to the harness.
 - Side goal: learn Rust. Small stages matter more than speed.
 
@@ -43,17 +43,19 @@ Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's ap
 
 ## 4. Accepted risks
 
-- `whatsapp-rust` is an unofficial client: it may break WhatsApp's terms and the number may be suspended. Hence a secondary number, no bulk messages and never starting a conversation with other people.
+- `whatsapp-rust` is an unofficial client: it may break WhatsApp's terms and the number may be suspended. Hence a secondary number, no bulk messages and never starting a conversation with other people, except to pass a task of mine to Instinct.
 - The library has not reached 1.0 yet and may change.
-- Everything the model reads goes to DeepSeek. Do not send passwords or sensitive data.
+- Everything the model reads goes to DeepSeek, including what contacts write. Do not send passwords or sensitive data.
 
 ## 5. Requirements
 
 ### Messages
-- Answer only direct messages from my number. Ignore groups, status updates and any other sender before they reach the model.
+- Answer only direct messages from my number and from saved contacts. Ignore groups, status updates and any other sender before they reach the model.
+- Keep each person's conversation apart. Limit how much contacts can write and spend.
+- `/instinct <task>`, only from me, goes to the Instinct assistant. Its replies come to me and never to the model.
 - Save each received message with a unique ID before processing it. A repeated message does not produce another answer.
 - States `pending`, `sending`, `completed`, `failed`. Pending messages are resumed on restart; a `sending` found on restart becomes `failed`, because the result is unknown.
-- Process one message at a time.
+- Process one person at a time, joining messages sent in a row.
 - If the result of a send is unknown, record it and do not resend blindly.
 
 ### Model and cost
@@ -75,7 +77,7 @@ Each stage ends working and tested before the next one starts.
 
 0. **Quick proof (done):** `whatsapp-rust` 0.9.0 compiles in Docker together with `rusqlite` 0.43 (0.44 conflicts). No number was linked.
 1. **Terminal (code ready; still to talk with the real key):** chat with DeepSeek, memory in SQLite, spending cap.
-2. **WhatsApp (code ready, number linked; still to confirm a real answer):** QR login with the other number, sender filter, deduplication and resuming.
+2. **WhatsApp (code ready, number linked; real answers confirmed):** QR login with the other number, sender filter, deduplication and resuming.
 3. **Internet and documents:** tool loop, search, page reading, Markdown to Word/PDF with `pandoc`.
 4. **GitHub and code:** isolated workspace, `git`, `gh`, OpenCode and confirmations.
 
@@ -85,13 +87,13 @@ Each stage ends working and tested before the next one starts.
 - I get a real answer on my WhatsApp.
 - It remembers earlier messages, even after the container restarts.
 - A duplicate message does not produce a second answer; pending ones are resumed.
-- Unauthorized senders and groups never reach the model.
+- Strangers and groups never reach the model.
 - An API failure and an exhausted cap behave in a controlled way.
 - Tests run without secrets and without cost, with a fake model and channel.
 
 ## 8. Out of scope
 
-Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple users, multiple agents and reading my personal conversations.
+Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple owners, multiple agents and reading my personal conversations.
 
 **My father-in-law's ERP:** a future, separate project. There the AI talks to customers, so it must use WhatsApp's official API, with the company's number and without this agent's tools (GitHub, workspace, open internet). The ideas and maybe the core can be reused; do not generalize anything now because of it.
 

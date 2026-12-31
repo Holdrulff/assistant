@@ -1,34 +1,45 @@
 use std::error::Error;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use tokio::sync::{Notify, mpsc};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, EventKind};
 use whatsapp_rust::wacore::types::message::MessageSource;
-use whatsapp_rust::{InboundDurabilityHook, Jid, PresencePolicy};
+use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePolicy, WAPatchName};
 
+use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
 use crate::harness::Harness;
 use crate::inbox::{Inbox, Incoming};
+use crate::instinct;
 use crate::llm::Model;
 use crate::pacer::Pacer;
 use crate::worker::{Channel, Worker};
 
-/// Connects to WhatsApp and answers the owner until told to stop.
+/// Most messages accepted from one contact in an hour. Ends a loop with another bot.
+const MAX_PER_CONTACT: u32 = 20;
+
+/// Connects to WhatsApp and answers the owner and saved contacts until told to stop.
 pub async fn run(
     harness: Harness<impl Model>,
     owner: Owner,
+    instinct: Option<String>,
     db_path: &str,
     session_path: &str,
     (per_hour, per_day): (NonZeroU32, NonZeroU32),
 ) -> Result<()> {
     let wake = Arc::new(Notify::new());
+    let contacts = Arc::new(Contacts::open(db_path)?);
+    contacts.set_instinct(instinct.as_deref())?;
     let receiver = Receiver {
         owner,
+        contacts: contacts.clone(),
         inbox: Mutex::new(Inbox::open(db_path)?),
         wake: wake.clone(),
     };
@@ -40,7 +51,21 @@ pub async fn run(
         // Do not show the number as online all day long.
         .with_presence_policy(PresencePolicy::Manual)
         .on_qr_code(|code, _| async move { show_qr(&code) })
+        .with_event_handler(AddressBook(contacts.clone()))
         .on_connected(|_| async { println!("WhatsApp connected.") })
+        .on_event_for(&[EventKind::Connected], {
+            let contacts = contacts.clone();
+            let asked = Arc::new(AtomicBool::new(false));
+            move |_, client| {
+                let contacts = contacts.clone();
+                let first_time = !asked.swap(true, Ordering::Relaxed);
+                async move {
+                    if first_time && let Err(error) = load_contacts(&client, &contacts).await {
+                        eprintln!("could not load the saved contacts: {error:#}");
+                    }
+                }
+            }
+        })
         .on_event(move |event, _| {
             if let Some(reason) = alarm(&event) {
                 // Fails only when the bot is already stopping.
@@ -54,6 +79,7 @@ pub async fn run(
     let worker = Worker {
         harness,
         inbox: Inbox::open(db_path)?,
+        contacts,
         channel: WhatsApp(bot.client()),
         pacer: Pacer::open(db_path, per_hour, per_day)?,
         failures: 0,
@@ -76,6 +102,66 @@ pub async fn run(
             bot.shutdown().await.into_result()?;
             Ok(())
         }
+    }
+}
+
+/// Asks for the whole address book when we have no copy. Later changes arrive by themselves.
+async fn load_contacts(client: &Client, contacts: &Contacts) -> Result<()> {
+    if !contacts.is_empty()? {
+        return Ok(());
+    }
+    let report = client
+        .resync_app_state(
+            [WAPatchName::CriticalUnblockLow],
+            AppStateResyncMode::Snapshot,
+        )
+        .await?;
+    if !report.all_synced() {
+        bail!("WhatsApp did not send them, restart the bot to try again");
+    }
+    Ok(())
+}
+
+/// Copies address book changes to the database. Runs inside the event bus, so none is dropped.
+struct AddressBook(Arc<Contacts>);
+
+impl EventHandler for AddressBook {
+    fn handle_event(&self, event: Arc<Event>) {
+        if let Err(error) = update_contacts(&self.0, &event) {
+            eprintln!("could not update a contact: {error:#}");
+        }
+    }
+
+    fn interest(&self) -> EventInterest {
+        EventInterest::of(&[EventKind::ContactUpdate, EventKind::ContactRemoved])
+    }
+}
+
+fn update_contacts(contacts: &Contacts, event: &Event) -> Result<()> {
+    match event {
+        Event::ContactUpdate(update) => {
+            let id = update.jid.to_string();
+            let action = &update.action;
+            let name = [&action.full_name, &action.first_name]
+                .into_iter()
+                .flatten()
+                .find(|name| !name.trim().is_empty());
+            let linked = action.pn_jid.as_deref().and_then(|jid| jid.parse().ok());
+            let phone: Option<Jid> = if update.jid.server.is_pn_family() {
+                Some(update.jid.clone())
+            } else {
+                linked
+            };
+            match (phone, name) {
+                (Some(phone), Some(name)) => contacts.save(&id, phone.user_base(), name),
+                // Some updates leave the phone out. Without a known one we could not recognize them.
+                (None, Some(name)) => contacts.rename(&id, name),
+                // No name means it is not saved.
+                (_, None) => contacts.remove(&id),
+            }
+        }
+        Event::ContactRemoved(removed) => contacts.remove(&removed.jid.to_string()),
+        _ => Ok(()),
     }
 }
 
@@ -123,6 +209,13 @@ impl Channel for WhatsApp {
         }
     }
 
+    async fn typing(&self, chat: &str) {
+        if let Ok(chat) = chat.parse::<Jid>() {
+            // The answer still goes out without it.
+            let _ = self.0.chatstate().send_composing(&chat).await;
+        }
+    }
+
     async fn send(&self, chat: &str, text: &str) -> Result<()> {
         let chat: Jid = chat.parse().context("invalid chat address")?;
         self.0.send_text(&chat, text).await?;
@@ -133,8 +226,33 @@ impl Channel for WhatsApp {
 /// Saves accepted messages before WhatsApp is told they arrived, so a crash loses nothing.
 struct Receiver {
     owner: Owner,
+    contacts: Arc<Contacts>,
     inbox: Mutex<Inbox>,
     wake: Arc<Notify>,
+}
+
+impl Receiver {
+    /// Saves a message worth answering. Returns whether there is one.
+    fn receive(&self, item: &InboundMessage, phone: &str) -> Result<bool> {
+        let Some(person) = identify(phone, &self.owner, &self.contacts)? else {
+            return Ok(false);
+        };
+        let Some(message) = accept(item, person) else {
+            return Ok(false);
+        };
+        let inbox = self
+            .inbox
+            .lock()
+            .map_err(|_| anyhow!("inbox lock poisoned"))?;
+        let person = &message.person;
+        let limited = *person != Person::Owner && !person.is_instinct();
+        if limited && inbox.received_last_hour(person)? >= MAX_PER_CONTACT {
+            eprintln!("Message ignored: this contact wrote too much in the last hour.");
+            return Ok(true);
+        }
+        inbox.add(&message)?;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -153,47 +271,33 @@ impl InboundDurabilityHook for Receiver {
                     known.map(|entry| entry.phone_number.to_string())
                 }
             };
-            let accepted = phone.and_then(|phone| accept(item, &phone, &self.owner));
-            if let Some(message) = accepted {
-                self.inbox
-                    .lock()
-                    .map_err(|_| "inbox lock poisoned")?
-                    .add(&message)?;
+            let accepted = match phone {
+                Some(phone) => self.receive(item, &phone)?,
+                None => false,
+            };
+            if accepted {
                 self.wake.notify_one();
             } else if is_direct(source) {
-                eprintln!("Direct message ignored: not text, or not from the allowed number.");
+                eprintln!("Direct message ignored: not text, or not from a saved contact.");
             }
         }
         Ok(())
     }
 }
 
-/// The only phone number the bot listens to.
+/// The phone number of the person the bot works for.
 pub struct Owner(String);
 
 impl Owner {
     pub fn parse(number: &str) -> Result<Self> {
-        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-        if !(10..=15).contains(&digits.len()) {
-            bail!(
-                "ALLOWED_WHATSAPP_NUMBER needs the full number, with country and area code (e.g. 5511987654321)"
-            );
-        }
+        let digits = full_number(number).context(
+            "ALLOWED_WHATSAPP_NUMBER needs the full number, with country and area code (e.g. 5511987654321)",
+        )?;
         Ok(Self(without_ninth_digit(&digits)))
     }
 
     fn is(&self, phone: &str) -> bool {
         self.0 == without_ninth_digit(phone)
-    }
-}
-
-/// WhatsApp still knows many Brazilian mobiles by the old number, without the extra 9.
-fn without_ninth_digit(phone: &str) -> String {
-    match phone.strip_prefix("55") {
-        Some(rest) if rest.len() == 11 && rest.as_bytes()[2] == b'9' => {
-            format!("55{}{}", &rest[..2], &rest[3..])
-        }
-        _ => phone.into(),
     }
 }
 
@@ -242,17 +346,35 @@ fn is_direct(source: &MessageSource) -> bool {
     !source.is_from_me && !source.is_group && (server.is_pn_family() || server.is_lid_family())
 }
 
-/// Decides whether a message enters the inbox. `phone` is the sender's number.
-fn accept(item: &InboundMessage, phone: &str, owner: &Owner) -> Option<Incoming> {
+/// Strangers get `None`.
+fn identify(phone: &str, owner: &Owner, contacts: &Contacts) -> Result<Option<Person>> {
+    if owner.is(phone) {
+        return Ok(Some(Person::Owner));
+    }
+    contacts.find(phone)
+}
+
+/// Decides whether a known person's message enters the inbox.
+fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
     let source = &item.info.source;
-    let text = item.message.text_content()?;
-    if !is_direct(source) || !owner.is(phone) || text.trim().is_empty() {
+    let text = if person.is_instinct() {
+        instinct::describe(&item.message)?
+    } else {
+        item.message.text_content()?.to_string()
+    };
+    if !is_direct(source) || text.trim().is_empty() {
         return None;
     }
+    // The sender picks the id, so a contact must not be able to use up one of someone else's.
+    let id = match &person {
+        Person::Owner => item.info.id.to_string(),
+        Person::Contact { phone, .. } => format!("{phone}/{}", item.info.id),
+    };
     Some(Incoming {
-        id: item.info.id.to_string(),
+        id,
+        person,
         chat: source.chat.to_non_ad_string(),
-        text: text.into(),
+        text,
     })
 }
 
@@ -261,13 +383,15 @@ mod tests {
     use std::sync::Arc;
 
     use whatsapp_rust::wacore::types::events::{
-        ClientOutdated, ConnectFailure, ConnectFailureReason, LoggedOut, ReachoutTimelock,
-        ReachoutTimelockUpdate, ServerAck, StreamReplaced, TempBanReason, TemporaryBan,
+        ClientOutdated, ConnectFailure, ConnectFailureReason, ContactRemoved, ContactUpdate,
+        LoggedOut, ReachoutTimelock, ReachoutTimelockUpdate, ServerAck, StreamReplaced,
+        TempBanReason, TemporaryBan,
     };
     use whatsapp_rust::wacore::types::message::MessageInfo;
     use whatsapp_rust::waproto::whatsapp::Message;
 
     use super::*;
+    use crate::contacts::tests::contact;
 
     const OWNER: &str = "5511987654321";
 
@@ -291,7 +415,120 @@ mod tests {
             .info(Arc::new(info))
             .build();
         let phone = sender_phone(&item.info.source)?.user_base().to_string();
-        accept(&item, &phone, &Owner::parse(OWNER).unwrap())
+        let contacts = Contacts::open(":memory:").unwrap();
+        contacts.save("ana", "5521911112222", "Ana").unwrap();
+        let owner = Owner::parse(OWNER).unwrap();
+        accept(&item, identify(&phone, &owner, &contacts).unwrap()?)
+    }
+
+    fn contact_update(jid: Jid, name: Option<&str>, phone: Option<Jid>) -> Event {
+        let mut action =
+            whatsapp_rust::waproto::whatsapp::sync_action_value::ContactAction::default();
+        action.full_name = name.map(String::from);
+        action.pn_jid = phone.map(|jid| jid.to_string());
+        let now = whatsapp_rust::wacore::time::now_utc();
+        Event::ContactUpdate(
+            ContactUpdate::builder()
+                .jid(jid)
+                .timestamp(now)
+                .action(Box::new(action))
+                .from_full_sync(false)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn address_book_follows_the_phone() {
+        let book = Contacts::open(":memory:").unwrap();
+        let (bob, ann) = (Jid::pn("14155550100"), Jid::lid("99887766554433"));
+        update_contacts(&book, &contact_update(bob.clone(), Some("Bob"), None)).unwrap();
+        let linked = Some(Jid::pn("14155550101"));
+        update_contacts(&book, &contact_update(ann.clone(), Some("Ann"), linked)).unwrap();
+        assert_eq!(book.find("14155550100").unwrap().unwrap().name(), "Bob");
+        assert_eq!(book.find("14155550101").unwrap().unwrap().name(), "Ann");
+        assert_eq!(book.find("99887766554433").unwrap(), None);
+
+        let removed = ContactRemoved::builder()
+            .jid(ann)
+            .timestamp(whatsapp_rust::wacore::time::now_utc())
+            .from_full_sync(false)
+            .build();
+        update_contacts(&book, &Event::ContactRemoved(removed)).unwrap();
+        update_contacts(&book, &contact_update(bob, Some(" "), None)).unwrap();
+        assert!(book.is_empty().unwrap());
+    }
+
+    #[test]
+    fn rename_without_a_phone_keeps_the_contact() {
+        let book = Contacts::open(":memory:").unwrap();
+        let ann = Jid::lid("99887766554433");
+        let rename = |name| contact_update(ann.clone(), Some(name), None);
+        // Not known yet, and nothing to recognize them by.
+        update_contacts(&book, &rename("Ann")).unwrap();
+        assert!(book.is_empty().unwrap());
+
+        let phone = Some(Jid::pn("14155550101"));
+        update_contacts(&book, &contact_update(ann.clone(), Some("Ann"), phone)).unwrap();
+        update_contacts(&book, &rename("Annie")).unwrap();
+        let found = book.find("14155550101").unwrap().expect("still saved");
+        assert_eq!(found.name(), "Annie");
+
+        update_contacts(&book, &rename(" ")).unwrap();
+        assert!(book.is_empty().unwrap());
+    }
+
+    #[test]
+    fn only_instinct_may_send_what_is_not_text() {
+        let mut photo = whatsapp_rust::waproto::whatsapp::message::ImageMessage::default();
+        photo.mimetype = Some("image/jpeg".into());
+        let mut image = Message::default();
+        image.image_message = whatsapp_rust::waproto::protobuf::MessageField::some(photo);
+        let info = MessageInfo {
+            source: direct(Jid::pn("14155550100")),
+            ..Default::default()
+        };
+        let item = InboundMessage::builder()
+            .message(Arc::new(image))
+            .info(Arc::new(info))
+            .build();
+        let from = |name| accept(&item, contact("14155550100", name));
+        assert!(from("Instinct").unwrap().text.contains("[image"));
+        assert_eq!(from("Ana"), None);
+    }
+
+    #[test]
+    fn accepts_a_saved_contact_under_their_own_name() {
+        let got = receive_text(direct(Jid::pn("5521911112222"))).unwrap();
+        assert_eq!(got.person, contact("5521911112222", "Ana"));
+        assert_eq!(got.id, "5521911112222/id1");
+    }
+
+    #[test]
+    fn contact_who_writes_too_much_is_ignored_but_the_owner_is_not() {
+        let contacts = Arc::new(Contacts::open(":memory:").unwrap());
+        contacts.save("ana", "5521911112222", "Ana").unwrap();
+        let receiver = Receiver {
+            owner: Owner::parse(OWNER).unwrap(),
+            contacts,
+            inbox: Mutex::new(Inbox::open(":memory:").unwrap()),
+            wake: Arc::new(Notify::new()),
+        };
+        for phone in ["5521911112222", OWNER] {
+            for n in 0..MAX_PER_CONTACT + 5 {
+                let info = MessageInfo {
+                    source: direct(Jid::pn(phone)),
+                    id: n.to_string().into(),
+                    ..Default::default()
+                };
+                let item = InboundMessage::builder()
+                    .message(Arc::new(Message::text("hi")))
+                    .info(Arc::new(info))
+                    .build();
+                receiver.receive(&item, phone).unwrap();
+            }
+        }
+        let inbox = receiver.inbox.lock().unwrap();
+        assert_eq!(inbox.count(), 2 * MAX_PER_CONTACT + 5);
     }
 
     fn receive_text(source: MessageSource) -> Option<Incoming> {
@@ -302,6 +539,7 @@ mod tests {
     fn accepts_the_owner_from_any_device() {
         let expected = Incoming {
             id: "id1".into(),
+            person: Person::Owner,
             chat: format!("{OWNER}@s.whatsapp.net"),
             text: "hi".into(),
         };
@@ -325,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_everyone_else() {
+    fn rejects_strangers() {
         for number in ["5511987654322", "5521987654321", "11987654321", ""] {
             assert_eq!(receive_text(direct(Jid::pn(number))), None, "{number}");
         }

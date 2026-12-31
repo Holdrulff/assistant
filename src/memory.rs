@@ -2,6 +2,8 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
+use crate::contacts::Person;
+
 /// One chat message, in the format the API expects.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Message {
@@ -16,6 +18,18 @@ impl Message {
             content: content.into(),
         }
     }
+}
+
+/// Adds a column to a table made by an older version. Old rows get the default.
+pub fn add_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let sql = "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2";
+    let found: u32 = db.query_row(sql, [table, column], |row| row.get(0))?;
+    if found == 0 {
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
+    Ok(())
 }
 
 /// Everything that survives a restart: messages and spending.
@@ -41,17 +55,20 @@ impl Memory {
                  cost_usd REAL NOT NULL
              );",
         )?;
+        // Before contacts could write, every message was the owner's.
+        add_column(&db, "messages", "person", "TEXT NOT NULL DEFAULT 'owner'")?;
         Ok(Self { db })
     }
 
-    /// The last `limit` messages, oldest first.
-    pub fn recent(&self, limit: u32) -> Result<Vec<Message>> {
+    /// The last `limit` messages of one person's conversation, oldest first.
+    pub fn recent(&self, person: &Person, limit: u32) -> Result<Vec<Message>> {
         let mut query = self.db.prepare(
             "SELECT role, content FROM
-                 (SELECT id, role, content FROM messages ORDER BY id DESC LIMIT ?1)
+                 (SELECT id, role, content FROM messages
+                  WHERE person = ?1 ORDER BY id DESC LIMIT ?2)
              ORDER BY id",
         )?;
-        let rows = query.query_map([limit], |row| {
+        let rows = query.query_map(params![person.key(), limit], |row| {
             Ok(Message {
                 role: row.get(0)?,
                 content: row.get(1)?,
@@ -61,15 +78,41 @@ impl Memory {
     }
 
     /// Saves question and answer together: both or neither.
-    pub fn save_turn(&mut self, question: &str, answer: &str) -> Result<()> {
+    pub fn save_turn(&mut self, person: &Person, question: &str, answer: &str) -> Result<()> {
         let tx = self.db.transaction()?;
         for (role, content) in [("user", question), ("assistant", answer)] {
             tx.execute(
-                "INSERT INTO messages (role, content) VALUES (?1, ?2)",
-                [role, content],
+                "INSERT INTO messages (role, content, person) VALUES (?1, ?2, ?3)",
+                [role, content, person.key()],
             )?;
         }
         Ok(tx.commit()?)
+    }
+
+    /// Erases one person's conversation. Returns how many messages there were.
+    pub fn forget(&self, person: &Person) -> Result<usize> {
+        let sql = "DELETE FROM messages WHERE person = ?1";
+        Ok(self.db.execute(sql, [person.key()])?)
+    }
+
+    /// Weekday, date and time at `utc_offset` (like "-03:00").
+    pub fn local_time(&self, utc_offset: &str) -> Result<String> {
+        let days = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        // SQLite returns NULL for an offset it does not understand, and that becomes an error.
+        let sql = "SELECT CAST(strftime('%w', 'now', ?1) AS INTEGER),
+                          strftime('%Y-%m-%d %H:%M', 'now', ?1)";
+        let (day, time): (u8, String) = self
+            .db
+            .query_row(sql, [utc_offset], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(format!("{}, {time}", days[usize::from(day)]))
     }
 
     /// US$ spent today. The day turns at midnight UTC (9 pm in Brasilia).
