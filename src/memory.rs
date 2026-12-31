@@ -1,14 +1,28 @@
+mod facts;
+
+pub use facts::{Fact, NewFact};
+
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use crate::contacts::Person;
+use crate::llm::ToolCall;
 
 /// One chat message, in the format the API expects.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// What the model asked for, when it used tools.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// The API wants the model's reasoning back while it is using tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Which request a tool result answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -16,6 +30,9 @@ impl Message {
         Self {
             role: role.into(),
             content: content.into(),
+            tool_calls: Vec::new(),
+            reasoning_content: None,
+            tool_call_id: None,
         }
     }
 }
@@ -57,6 +74,7 @@ impl Memory {
         )?;
         // Before contacts could write, every message was the owner's.
         add_column(&db, "messages", "person", "TEXT NOT NULL DEFAULT 'owner'")?;
+        facts::create_tables(&db)?;
         Ok(Self { db })
     }
 
@@ -69,10 +87,8 @@ impl Memory {
              ORDER BY id",
         )?;
         let rows = query.query_map(params![person.key(), limit], |row| {
-            Ok(Message {
-                role: row.get(0)?,
-                content: row.get(1)?,
-            })
+            let (role, content): (String, String) = (row.get(0)?, row.get(1)?);
+            Ok(Message::new(&role, &content))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

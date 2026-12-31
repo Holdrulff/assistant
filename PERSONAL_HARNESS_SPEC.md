@@ -60,9 +60,16 @@ Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's ap
 - If the result of a send is unknown, record it and do not resend blindly.
 
 ### Model and cost
-- Context: a configurable system prompt plus the last N messages (initially 12).
+- Context: a configurable system prompt, the last N messages (initially 12) and the facts known about the person.
 - Timeout, output limit and a maximum number of tool steps per message.
 - Record tokens and cost. Daily cap (initially US$ 0.10), checked before each call, with a notice when it runs out. DeepSeek's price doubles at peak hours.
+
+### Memory
+- Three layers in SQLite: latest messages, facts (profile, preference, event) and full-text search over everything.
+- The model writes facts by itself and in silence, with tools. `/memory` lets me see and erase mine.
+- Facts and search belong to one person. The harness decides whose they are, never the model.
+- A changed fact is replaced, and the old one is kept only for the search. A forgotten fact is really erased.
+- No embeddings, graph or background review until a measured failure asks for them. The first version got 18 of 18 cases right on the real model.
 
 ### Tools and security
 - Everything that comes from pages, files and repositories is untrusted data, never an instruction.
@@ -80,6 +87,7 @@ Each stage ends working and tested before the next one starts.
 1. **Terminal (code ready; still to talk with the real key):** chat with DeepSeek, memory in SQLite, spending cap.
 2. **WhatsApp (code ready, number linked; real answers confirmed):** QR login with the other number, sender filter, deduplication and resuming.
 3. **Internet and documents:** tool loop, search, page reading, Markdown to Word/PDF with `pandoc`.
+   The tool loop is ready (up to 4 model calls per message); it came with the memory.
 4. **GitHub and code:** isolated workspace, `git`, `gh`, OpenCode and confirmations.
 
 ## 7. Acceptance criteria (stages 1 and 2)
