@@ -34,6 +34,17 @@ Para apagar a memória **e a conexão com o WhatsApp** (não tem volta):
 docker compose down -v
 ```
 
+## Proteção contra ban
+
+Nada garante que o número não será banido: a biblioteca não é oficial. O bot reduz o risco assim:
+
+- Só responde a você, nunca começa conversa, ignora grupos e status.
+- Espera pelo menos 3 s entre envios, com teto de 60 por hora e 300 por dia (`MAX_SENDS_PER_HOUR`, `MAX_SENDS_PER_DAY`). Acima disso a resposta espera, não se perde. Os números são escolha nossa: o WhatsApp não publica os dele.
+- Não repete envio que falhou e para depois de 3 falhas seguidas.
+- Para na hora se o WhatsApp avisar de ban, restrição, recusa 463 ou sessão duplicada. **Não ligue de novo sem olhar o WhatsApp no celular do bot**: insistir piora.
+
+O Docker não religa o bot sozinho, de propósito. Não adicione `restart: always`.
+
 ## Testar
 
 Sem chave e sem custo, com modelo e servidor falsos. O GitHub roda o mesmo a cada push, mais formatação e `clippy`.
@@ -47,9 +58,10 @@ docker build --target test --progress plain .
 | Arquivo | Faz |
 |---|---|
 | `src/main.rs` | Monta as peças e escolhe WhatsApp ou terminal |
-| `src/whatsapp.rs` | Conexão, QR e filtro de remetente |
+| `src/whatsapp.rs` | Conexão, QR, filtro de remetente e parada em caso de ban |
 | `src/inbox.rs` | Caixa de entrada: cada mensagem recebida e seu estado |
 | `src/worker.rs` | Responde a caixa de entrada, uma por vez |
+| `src/pacer.rs` | Limite de envios por hora e por dia |
 | `src/terminal.rs` | Conversa sem WhatsApp |
 | `src/harness.rs` | Junta memória, modelo e teto de gasto |
 | `src/llm.rs` | Fala com a DeepSeek |

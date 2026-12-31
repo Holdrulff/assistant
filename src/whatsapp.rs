@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,14 +7,15 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::message::MessageSource;
-use whatsapp_rust::{InboundDurabilityHook, Jid};
+use whatsapp_rust::{InboundDurabilityHook, Jid, PresencePolicy};
 
 use crate::harness::Harness;
 use crate::inbox::{Inbox, Incoming};
 use crate::llm::Model;
+use crate::pacer::Pacer;
 use crate::worker::{Channel, Worker};
 
 /// Connects to WhatsApp and answers the owner until told to stop.
@@ -22,6 +24,7 @@ pub async fn run(
     owner: Owner,
     db_path: &str,
     session_path: &str,
+    (per_hour, per_day): (NonZeroU32, NonZeroU32),
 ) -> Result<()> {
     let wake = Arc::new(Notify::new());
     let receiver = Receiver {
@@ -29,13 +32,22 @@ pub async fn run(
         inbox: Mutex::new(Inbox::open(db_path)?),
         wake: wake.clone(),
     };
+    let (trouble, mut troubles) = mpsc::unbounded_channel();
     let mut bot = Bot::builder()
         .with_backend(SqliteStore::open(session_path).await?)
         .with_inbound_durability_hook(receiver)
         .skip_history_sync()
+        // Do not show the number as online all day long.
+        .with_presence_policy(PresencePolicy::Manual)
         .on_qr_code(|code, _| async move { show_qr(&code) })
         .on_connected(|_| async { println!("WhatsApp conectado.") })
-        .on_logged_out(|_| async { eprintln!("O aparelho foi desconectado pelo celular.") })
+        .on_event(move |event, _| {
+            if let Some(reason) = alarm(&event) {
+                // Fails only when the bot is already stopping.
+                let _ = trouble.send(reason);
+            }
+            async {}
+        })
         .build()
         .await?
         .spawn();
@@ -43,9 +55,19 @@ pub async fn run(
         harness,
         inbox: Inbox::open(db_path)?,
         channel: WhatsApp(bot.client()),
+        pacer: Pacer::open(db_path, per_hour, per_day)?,
+        failures: 0,
     };
 
     tokio::select! {
+        // In order: the reason for a stop is more useful than "connection ended".
+        biased;
+        Some(reason) = troubles.recv() => {
+            if let Err(error) = bot.shutdown().await.into_result() {
+                eprintln!("falha ao desligar: {error}");
+            }
+            bail!("parei para proteger o número: {reason}")
+        }
         outcome = &mut bot => bail!("a conexão com o WhatsApp terminou: {outcome:?}"),
         result = worker.run(wake) => result,
         result = stop_signal() => {
@@ -177,6 +199,39 @@ fn without_ninth_digit(phone: &str) -> String {
     }
 }
 
+/// Why the bot must stop, when WhatsApp says the account is in trouble.
+fn alarm(event: &Event) -> Option<String> {
+    match event {
+        Event::TemporaryBan(ban) => Some(format!(
+            "ban temporário ({}). Não ligue o bot antes de {} min",
+            ban.code,
+            ban.expire.as_secs().div_ceil(60)
+        )),
+        Event::ConnectFailure(failure) if !failure.reason.should_reconnect() => Some(format!(
+            "o WhatsApp recusou a conexão ({:?})",
+            failure.reason
+        )),
+        Event::LoggedOut(logout) => Some(format!(
+            "o aparelho foi desconectado ({:?}). Veja o WhatsApp no celular do bot",
+            logout.reason
+        )),
+        Event::ClientOutdated(_) => {
+            Some("o WhatsApp exige uma versão mais nova da biblioteca".into())
+        }
+        Event::StreamReplaced(_) => Some("a mesma sessão foi aberta em outro lugar".into()),
+        Event::ReachoutTimelockUpdate(update) if update.state.is_active == Some(true) => {
+            Some("o WhatsApp restringiu a conta. Veja o aviso no celular do bot".into())
+        }
+        // 463: refused because the account is restricted. The send itself reports success.
+        Event::ServerAck(ack)
+            if ack.class.as_deref() == Some("message") && ack.error.as_deref() == Some("463") =>
+        {
+            Some("o WhatsApp recusou uma mensagem (463), sinal de restrição".into())
+        }
+        _ => None,
+    }
+}
+
 /// The sender's phone number, when the message itself carries it.
 /// WhatsApp may identify people by an internal id (LID) instead.
 fn sender_phone(source: &MessageSource) -> Option<&Jid> {
@@ -209,6 +264,10 @@ fn accept(item: &InboundMessage, phone: &str, owner: &Owner) -> Option<Incoming>
 mod tests {
     use std::sync::Arc;
 
+    use whatsapp_rust::wacore::types::events::{
+        ConnectFailure, ConnectFailureReason, LoggedOut, ReachoutTimelock, ReachoutTimelockUpdate,
+        ServerAck, StreamReplaced, TempBanReason, TemporaryBan,
+    };
     use whatsapp_rust::wacore::types::message::MessageInfo;
     use whatsapp_rust::waproto::whatsapp::Message;
 
@@ -312,6 +371,68 @@ mod tests {
         assert!(Owner::parse("+55 (11) 98765-4321").unwrap().is(OWNER));
         for bad in ["", "abc", "98765-4321", "1234567890123456"] {
             assert!(Owner::parse(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    fn nack(class: &str, error: Option<&str>) -> Event {
+        Event::ServerAck(
+            ServerAck::builder()
+                .id("id1".into())
+                .class(class.into())
+                .maybe_error(error.map(String::from))
+                .build(),
+        )
+    }
+
+    fn timelock(active: bool) -> Event {
+        let mut state = ReachoutTimelock::default();
+        state.is_active = Some(active);
+        Event::ReachoutTimelockUpdate(ReachoutTimelockUpdate::builder().state(state).build())
+    }
+
+    #[test]
+    fn temporary_ban_stops_and_says_for_how_long() {
+        let ban = TemporaryBan::builder()
+            .code(TempBanReason::SentToTooManyPeople)
+            .expire(Duration::from_secs(5_400))
+            .build();
+        let reason = alarm(&Event::TemporaryBan(Box::new(ban))).unwrap();
+        assert!(reason.contains("90 min"), "{reason}");
+    }
+
+    #[test]
+    fn stops_when_the_account_is_in_trouble() {
+        let refused = ConnectFailure::builder()
+            .reason(ConnectFailureReason::TempBanned)
+            .build();
+        let locked = LoggedOut::builder()
+            .on_connect(true)
+            .reason(ConnectFailureReason::AccountLocked)
+            .build();
+        for event in [
+            Event::ConnectFailure(refused),
+            Event::LoggedOut(Box::new(locked)),
+            Event::StreamReplaced(StreamReplaced::builder().build()),
+            nack("message", Some("463")),
+            timelock(true),
+        ] {
+            assert!(alarm(&event).is_some(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_running_on_harmless_events() {
+        let busy = ConnectFailure::builder()
+            .reason(ConnectFailureReason::ServiceUnavailable)
+            .build();
+        for event in [
+            Event::ConnectFailure(busy),
+            nack("message", None),
+            nack("message", Some("503")),
+            nack("receipt", Some("463")),
+            timelock(false),
+        ] {
+            assert_eq!(alarm(&event), None, "{event:?}");
         }
     }
 }

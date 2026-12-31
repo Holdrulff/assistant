@@ -1,4 +1,5 @@
 use std::env;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -12,6 +13,8 @@ pub struct Config {
     pub db_path: String,
     pub session_path: String,
     pub owner_number: String,
+    /// Most messages sent per hour and per day.
+    pub sends: (NonZeroU32, NonZeroU32),
     pub limits: Limits,
 }
 
@@ -48,6 +51,11 @@ impl Config {
             db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
             session_path: var(&lookup, "SESSION_PATH", "/data/whatsapp.db".into())?,
             owner_number: var(&lookup, "ALLOWED_WHATSAPP_NUMBER", String::new())?,
+            // Far above one person's chat, far below the volumes reported in bans.
+            sends: (
+                var(&lookup, "MAX_SENDS_PER_HOUR", NonZeroU32::new(60).unwrap())?,
+                var(&lookup, "MAX_SENDS_PER_DAY", NonZeroU32::new(300).unwrap())?,
+            ),
             limits: Limits {
                 history_messages: var(&lookup, "MAX_HISTORY_MESSAGES", 12)?,
                 max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 512)?,
@@ -102,6 +110,11 @@ mod tests {
         assert_eq!(config.api_key, "k");
         assert_eq!(config.model, "deepseek-flash");
         assert_eq!(config.limits.daily_budget_usd, 0.10);
+    }
+
+    #[test]
+    fn zero_sends_is_an_error() {
+        assert!(load(&[("DEEPSEEK_API_KEY", "k"), ("MAX_SENDS_PER_DAY", "0")]).is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod harness;
 mod inbox;
 mod llm;
 mod memory;
+mod pacer;
 mod terminal;
 mod whatsapp;
 mod worker;
@@ -30,7 +31,14 @@ async fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         None => {
             let owner = Owner::parse(&config.owner_number)?;
-            whatsapp::run(harness, owner, &config.db_path, &config.session_path).await
+            whatsapp::run(
+                harness,
+                owner,
+                &config.db_path,
+                &config.session_path,
+                config.sends,
+            )
+            .await
         }
         Some("terminal") => terminal::run(harness).await,
         Some(other) => bail!("modo desconhecido: {other}. Use sem nada (WhatsApp) ou \"terminal\""),
