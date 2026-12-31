@@ -21,6 +21,10 @@ pub struct Config {
     pub owner_number: String,
     pub instinct_number: Option<String>,
     pub trusted_numbers: Vec<String>,
+    /// Opens the messages sent to contacts.
+    pub owner_name: String,
+    /// Local time of the morning summary, like "07:30". None turns it off.
+    pub summary_time: Option<String>,
     /// Most messages sent per hour and per day.
     pub sends: (NonZeroU32, NonZeroU32),
     pub limits: Limits,
@@ -74,6 +78,9 @@ impl Config {
                 .map(full_number)
                 .collect::<Option<_>>()
                 .context("TRUSTED_NUMBERS needs full numbers, with country code, split by commas")?,
+            owner_name: var(&lookup, "OWNER_NAME", "my owner".into())?,
+            summary_time: Some(var(&lookup, "SUMMARY_TIME", String::new())?)
+                .filter(|time| !time.is_empty()),
             // Far above one person's chat, far below the volumes reported in bans.
             sends: (
                 var(&lookup, "MAX_SENDS_PER_HOUR", NonZeroU32::new(60).unwrap())?,
@@ -92,11 +99,26 @@ impl Config {
         if !["low", "high", "max"].contains(&config.reasoning_effort.as_str()) {
             bail!("invalid value in REASONING_EFFORT: use low, high or max");
         }
+        if config
+            .summary_time
+            .as_deref()
+            .is_some_and(|time| !is_time(time))
+        {
+            bail!("invalid value in SUMMARY_TIME: use something like 07:30");
+        }
         if config.api_key.is_empty() {
             bail!("DEEPSEEK_API_KEY is empty: fill in the .env file");
         }
         Ok(config)
     }
+}
+
+fn is_time(text: &str) -> bool {
+    let below = |part: &str, limit: u8| {
+        part.len() == 2 && part.parse::<u8>().is_ok_and(|number| number < limit)
+    };
+    text.split_once(':')
+        .is_some_and(|(hour, minute)| below(hour, 24) && below(minute, 60))
 }
 
 /// Reads a variable and converts it. Missing or empty means the default.
@@ -123,6 +145,25 @@ fn money(lookup: impl Fn(&str) -> Option<String>, name: &str, default: f64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_time_must_be_a_time() {
+        let load = |time: &'static str| {
+            Config::load(|name| match name {
+                "DEEPSEEK_API_KEY" => Some("k".into()),
+                "SUMMARY_TIME" => Some(time.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(load("").unwrap().summary_time, None);
+        assert_eq!(
+            load("07:30").unwrap().summary_time.as_deref(),
+            Some("07:30")
+        );
+        for bad in ["7:30", "24:00", "07:60", "morning", "07-30"] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn instinct_number_is_optional_but_must_be_complete() {

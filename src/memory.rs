@@ -115,6 +115,15 @@ impl Memory {
         Ok(tx.commit()?)
     }
 
+    /// Adds something the bot wrote without being asked by this person.
+    pub fn save_sent(&self, person: &Person, text: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO messages (role, content, person) VALUES ('assistant', ?1, ?2)",
+            [text, person.key()],
+        )?;
+        Ok(())
+    }
+
     /// Erases one person's conversation. Returns how many messages there were.
     pub fn forget(&self, person: &Person) -> Result<usize> {
         let sql = "DELETE FROM messages WHERE person = ?1";

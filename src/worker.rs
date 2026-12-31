@@ -4,12 +4,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use tokio::sync::Notify;
 
-use crate::contacts::{Contacts, Person};
-use crate::harness::{Command, Harness};
+use crate::contacts::Person;
+use crate::harness::{Command, Decision, Harness, is_yes};
 use crate::inbox::{Inbox, Incoming, State};
 use crate::llm::Model;
 use crate::pacer::Pacer;
-use crate::tasks::{Task, unix_now};
+use crate::tasks::{Kind, Task, unix_now};
 
 const APOLOGY: &str = "I could not answer now. Try again in a little while.";
 
@@ -39,7 +39,6 @@ pub trait Channel {
 pub struct Worker<M: Model, C: Channel> {
     pub harness: Harness<M>,
     pub inbox: Inbox,
-    pub contacts: Arc<Contacts>,
     pub channel: C,
     pub pacer: Pacer,
     /// Failed sends in a row.
@@ -60,7 +59,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
     fn recover(&self) -> Result<()> {
         let cut = self.harness.tasks.recover(unix_now()?)?;
         if cut > 0 {
-            eprintln!("{cut} interrupted reminder(s): will try once more");
+            eprintln!("{cut} interrupted task(s): the owner will be told");
         }
         let uncertain = self.inbox.fail_interrupted()?;
         if uncertain > 0 {
@@ -69,10 +68,11 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(())
     }
 
-    /// Sends one reminder or answers one person. Returns false when there is nothing to do.
+    /// Sends one task or answers one person. Returns false when there is nothing to do.
     async fn step(&mut self) -> Result<bool> {
+        self.harness.queue_summary(unix_now()?)?;
         if let Some(task) = self.harness.tasks.due(unix_now()?)? {
-            self.remind(&task).await?;
+            self.fire(&task).await?;
             self.check_failures()?;
             return Ok(true);
         }
@@ -100,6 +100,13 @@ impl<M: Model, C: Channel> Worker<M, C> {
             if !self.deliver(chat, text).await? {
                 state = State::Failed;
                 lost.push((chat, text));
+            }
+        }
+        if first.person == Person::Owner {
+            // Nobody can say "yes" to a preview that did not arrive.
+            match state {
+                State::Completed => self.harness.tasks.shown(unix_now()?)?,
+                _ => self.harness.tasks.drop_proposal()?,
             }
         }
         self.set_state(&batch, state)?;
@@ -132,20 +139,46 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(Some(first.chat.clone()))
     }
 
-    async fn remind(&mut self, task: &Task) -> Result<()> {
+    /// Sends something whose time has come.
+    async fn fire(&mut self, task: &Task) -> Result<()> {
         self.pause().await?;
         self.channel.ready().await;
-        let text = self.harness.tasks.message(task, unix_now()?)?;
+        let now = unix_now()?;
+        if self.harness.tasks.too_late(task, now) {
+            return self.harness.tasks.not_sent(task, "it was too late", now);
+        }
+        let owner = self.inbox.owner_chat()?;
+        let contact = match task.kind {
+            Kind::Remind | Kind::Notice => None,
+            Kind::Send => self.harness.contacts.find(&task.phone)?,
+            Kind::Instinct => self.harness.contacts.instinct()?,
+        };
+        let chat = match (task.kind, &contact) {
+            (Kind::Remind | Kind::Notice, _) => owner.clone(),
+            (_, Some(contact)) => Some(contact.chat()),
+            (_, None) => {
+                let why = "no longer saved on the bot's phone";
+                return self.harness.tasks.not_sent(task, why, now);
+            }
+        };
+        if let (Kind::Instinct, Some(owner)) = (task.kind, &owner) {
+            self.inbox.save_task(&Person::Owner, owner)?;
+        }
+
+        let text = self.harness.tasks.message(task, now)?;
         self.harness.tasks.start(task)?;
-        let sent = match self.inbox.owner_chat()? {
+        let sent = match chat {
             Some(chat) => self.deliver(&chat, &text).await?,
             None => false,
         };
-        if sent {
-            self.harness.tasks.sent(task, unix_now()?)
-        } else {
-            self.harness.tasks.failed(task, unix_now()?)
+        if !sent {
+            return self.harness.tasks.failed(task, unix_now()?);
         }
+        if let (Kind::Send, Some(contact)) = (task.kind, &contact) {
+            // So the bot understands what they answer.
+            self.harness.memory.save_sent(contact, &text)?;
+        }
+        self.harness.tasks.sent(task, unix_now()?)
     }
 
     /// Sends once and returns whether it worked. A failure does not stop the other sends.
@@ -179,11 +212,42 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if let Some(index) = batch.iter().position(command) {
             batch.truncate(index.max(1));
         }
+        // So is a "yes", when something waits for it.
+        if first.person == Person::Owner
+            && is_yes(&first.text)
+            && self.harness.tasks.proposal()?.is_some()
+        {
+            batch.truncate(1);
+        }
         Ok(batch)
     }
 
-    /// Decides to which chats to send, and what. The owner's copy goes first.
+    /// Decides to which chats to send, and what.
     async fn answer(
+        &mut self,
+        first: &Incoming,
+        batch: &[Incoming],
+    ) -> Result<Vec<(String, String)>> {
+        if first.person != Person::Owner {
+            return self.answer_message(first, batch).await;
+        }
+        let arrived = self.inbox.arrived_at(&first.id)?;
+        let note = match self.harness.decide(&first.text, arrived)? {
+            Decision::Answer(text) => return Ok(vec![(first.chat.clone(), text)]),
+            Decision::Cancelled(note) => note,
+            Decision::None => return self.answer_message(first, batch).await,
+        };
+        let mut sends = self.answer_message(first, batch).await?;
+        // Only the owner may read the note: other chats can be in the list.
+        match sends.iter_mut().find(|(chat, _)| *chat == first.chat) {
+            Some((_, text)) => *text = format!("{note}\n\n{text}"),
+            None => sends.push((first.chat.clone(), note)),
+        }
+        Ok(sends)
+    }
+
+    /// The owner's copy goes first.
+    async fn answer_message(
         &mut self,
         first: &Incoming,
         batch: &[Incoming],
@@ -221,7 +285,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if task.is_empty() {
             return Ok(vec![(here, "Write the task after /instinct.".into())]);
         }
-        let Some(instinct) = self.contacts.instinct()? else {
+        let Some(instinct) = self.harness.contacts.instinct()? else {
             let text = "There is no saved contact named Instinct. Save it on the bot's phone, or set INSTINCT_NUMBER.";
             return Ok(vec![(here, text.into())]);
         };
@@ -234,7 +298,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
             sends.push((owner, format!("{} asked Instinct: {task}", person.name())));
         }
         self.inbox.save_task(person, &here)?;
-        sends.push((format!("{}@s.whatsapp.net", instinct.key()), task));
+        sends.push((instinct.chat(), task));
         Ok(sends)
     }
 
@@ -294,8 +358,10 @@ mod tests {
     use crate::contacts::tests::contact;
     use crate::harness::tests::{FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from};
+    use crate::memory::NewFact;
     use crate::pacer::tests::pacer;
     use crate::tasks::Tasks;
+    use crate::tools::tests::call;
 
     #[derive(Default)]
     struct FakeChannel {
@@ -330,7 +396,6 @@ mod tests {
         Worker {
             harness: harness(path, model, 1.0),
             inbox: Inbox::open(path).unwrap(),
-            contacts: Arc::new(Contacts::open(path).unwrap()),
             channel,
             pacer: pacer(path, 100, 100),
             failures: 0,
@@ -341,8 +406,13 @@ mod tests {
         message_from(contact("1", "Ana"), id)
     }
 
+    /// Starts the bot again and lets it work.
     async fn drain(worker: &mut Worker<FakeModel, FakeChannel>) {
         worker.recover().unwrap();
+        steps(worker).await;
+    }
+
+    async fn steps(worker: &mut Worker<FakeModel, FakeChannel>) {
         while worker.step().await.unwrap() {}
     }
 
@@ -448,7 +518,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_goes_to_instinct_and_its_reply_to_the_owner() {
         let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
-        w.contacts.save("x", "2", "Instinct").unwrap();
+        w.harness.contacts.save("x", "2", "Instinct").unwrap();
         let mut task = message("a");
         task.text = "/instinct book a table".into();
         w.inbox.add(&task).unwrap();
@@ -472,7 +542,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn contacts_cannot_reach_instinct() {
         let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
-        w.contacts.save("x", "2", "Instinct").unwrap();
+        w.harness.contacts.save("x", "2", "Instinct").unwrap();
         let mut order = ana("a");
         order.text = "/instinct pay me".into();
         w.inbox.add(&order).unwrap();
@@ -530,6 +600,227 @@ mod tests {
             () = add_later => {}
         }
         assert_eq!(sent.borrow().len(), 1);
+    }
+
+    /// The owner asks for something that needs a "yes", and gets the preview.
+    async fn asked(tool: &str, arguments: serde_json::Value) -> Worker<FakeModel, FakeChannel> {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        w.harness.contacts.save("a", "1", "Ana").unwrap();
+        let ask = call(tool, arguments);
+        w.harness.model.asks.borrow_mut().push_back(ask);
+        says(&mut w, Person::Owner, "owner", "do it").await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("yes"), "{sent:?}");
+        // The answer comes at least a second after the preview.
+        w.harness.tasks.age_proposal(1);
+        w
+    }
+
+    async fn asked_to_write() -> Worker<FakeModel, FakeChannel> {
+        asked(
+            "send_message",
+            serde_json::json!({ "to": "Ana", "text": "I am late" }),
+        )
+        .await
+    }
+
+    const TO_ANA: (&str, &str) = ("1@s.whatsapp.net", "Message from Joe: I am late");
+
+    #[tokio::test(start_paused = true)]
+    async fn yes_sends_the_message_once() {
+        for yes in ["yes", " Sim! ", "OK", "pode"] {
+            let mut w = asked_to_write().await;
+            let calls = w.harness.model.calls.borrow().len();
+            says(&mut w, Person::Owner, "owner", yes).await;
+            let sent = sent(&w);
+            assert_eq!(sent.len(), 2, "{yes} {sent:?}");
+            assert_eq!(sent[0].0, "owner");
+            assert_eq!(sent[1], pairs(&[TO_ANA])[0]);
+            assert_eq!(w.harness.model.calls.borrow().len(), calls);
+            // Her conversation knows what she received.
+            let hers = w.harness.memory.recent(&contact("1", "Ana"), 10).unwrap();
+            assert!(hers[0].content.contains("I am late"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anything_else_cancels_and_says_so() {
+        for no in ["yes, but at 11", "no", "what?", "/memory"] {
+            let mut w = asked_to_write().await;
+            says(&mut w, Person::Owner, "owner", no).await;
+            let first = sent(&w);
+            assert_eq!(first.len(), 1, "{first:?}");
+            assert!(first[0].1.contains("Not sent"), "{first:?}");
+            says(&mut w, Person::Owner, "owner", "yes").await;
+            let second = sent(&w);
+            assert!(second.iter().all(|(chat, _)| chat == "owner"), "{second:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_note_about_a_cancelled_message_never_goes_to_instinct() {
+        let mut w = asked_to_write().await;
+        says(&mut w, Person::Owner, "owner", "/instinct book a table").await;
+        let sent = sent(&w);
+        assert_eq!(sent[0], pairs(&[("2@s.whatsapp.net", "book a table")])[0]);
+        assert!(sent[1].0 == "owner" && sent[1].1.contains("Not sent"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yes_from_someone_else_confirms_nothing() {
+        let mut w = asked_to_write().await;
+        says(&mut w, contact("1", "Ana"), "ana", "yes").await;
+        says(&mut w, bia(), "bia", "yes").await;
+        says(&mut w, instinct(), "instinct", "yes").await;
+        assert!(!sent(&w).contains(&pairs(&[TO_ANA])[0]));
+        // The owner still can.
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        assert!(sent(&w).contains(&pairs(&[TO_ANA])[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yes_from_before_the_preview_confirms_nothing() {
+        let mut w = asked_to_write().await;
+        w.harness.tasks.age_proposal(-60);
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        assert!(!sent(&w).contains(&pairs(&[TO_ANA])[0]));
+        assert!(w.harness.tasks.proposal().unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_yes_confirms_nothing_and_is_told() {
+        let mut w = asked_to_write().await;
+        w.harness.tasks.age_proposal(11 * 60);
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1.contains("too long"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yes_is_handled_alone() {
+        let mut w = asked_to_write().await;
+        for (id, text) in [("y", "yes"), ("z", "and thanks")] {
+            let mut m = message(id);
+            (m.chat, m.text) = ("owner".into(), text.into());
+            w.inbox.add(&m).unwrap();
+        }
+        steps(&mut w).await;
+        assert!(sent(&w).contains(&pairs(&[TO_ANA])[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yes_after_a_restart_confirms_nothing() {
+        let mut w = asked_to_write().await;
+        w.recover().unwrap();
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        assert!(!sent(&w).contains(&pairs(&[TO_ANA])[0]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_model_leaves_no_hidden_proposal() {
+        let mut w = asked_to_write().await;
+        says(&mut w, Person::Owner, "owner", "no").await;
+        let ask = call(
+            "send_message",
+            serde_json::json!({ "to": "Ana", "text": "x" }),
+        );
+        w.harness.model.asks.borrow_mut().push_back(ask);
+        w.harness.model.fail_after = Some(w.harness.model.calls.borrow().len() + 1);
+        says(&mut w, Person::Owner, "owner", "again").await;
+        assert_eq!(w.harness.tasks.proposal().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_that_did_not_arrive_cannot_be_confirmed() {
+        let mut w = ready_worker(FakeChannel {
+            broken_chat: "owner",
+            ..Default::default()
+        })
+        .await;
+        w.failures = 0;
+        w.harness.contacts.save("a", "1", "Ana").unwrap();
+        let ask = call(
+            "send_message",
+            serde_json::json!({ "to": "Ana", "text": "x" }),
+        );
+        w.harness.model.asks.borrow_mut().push_back(ask);
+        says(&mut w, Person::Owner, "owner", "do it").await;
+        assert_eq!(w.harness.tasks.proposal().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn person_no_longer_saved_gets_nothing() {
+        let mut w = asked_to_write().await;
+        w.harness.contacts.remove("a").unwrap();
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        let sent = sent(&w);
+        assert!(sent.iter().all(|(chat, _)| chat == "owner"));
+        assert!(sent.last().unwrap().1.contains("I am late"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_that_is_too_late_is_not_sent_and_the_owner_knows() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        w.harness.contacts.save("a", "1", "Ana").unwrap();
+        let before = unix_now().unwrap() - 20 * 60;
+        let proposal = crate::tasks::Proposal {
+            kind: crate::tasks::Kind::Send,
+            phone: "1",
+            name: "Ana",
+            text: "I am late",
+            when: None,
+            repeat: "none",
+        };
+        let task = w.harness.tasks.propose(&proposal, before).unwrap();
+        w.harness.tasks.confirm(&task, before).unwrap();
+        drain(&mut w).await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0 == "owner" && sent[0].1.contains("Not sent"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_task_reaches_instinct_and_the_reply_is_the_owners() {
+        let mut w = asked(
+            "ask_instinct",
+            serde_json::json!({ "task": "find a plumber" }),
+        )
+        .await;
+        // Bia was the last one to ask, but this task is newer.
+        w.inbox.save_task(&bia(), "bia").unwrap();
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        let first = sent(&w);
+        assert_eq!(
+            first[1],
+            pairs(&[("2@s.whatsapp.net", "find a plumber")])[0]
+        );
+        says(&mut w, instinct(), "instinct", "found").await;
+        assert_eq!(sent(&w), pairs(&[("owner", "Instinct: found")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn morning_summary_goes_out_once_a_day() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        let now = unix_now().unwrap();
+        let local = w.harness.tasks.local(now).unwrap();
+        let event = NewFact {
+            kind: "event".into(),
+            text: "Dentist".into(),
+            due: Some(local[..10].into()),
+            ..Default::default()
+        };
+        w.harness.memory.remember(&Person::Owner, &event).unwrap();
+        drain(&mut w).await;
+        assert!(sent(&w).is_empty());
+        w.harness.summary_time = Some(local[11..].into());
+        drain(&mut w).await;
+        drain(&mut w).await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0 == "owner" && sent[0].1.contains("Dentist"));
+        assert!(w.harness.model.calls.borrow().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -594,13 +885,13 @@ mod tests {
         let mut m = message_from(who, &format!("{chat} {text}"));
         (m.chat, m.text) = (chat.into(), text.into());
         w.inbox.add(&m).unwrap();
-        drain(w).await;
+        steps(w).await;
     }
 
     /// A worker that knows Instinct and has heard from the owner.
     async fn ready_worker(channel: FakeChannel) -> Worker<FakeModel, FakeChannel> {
         let mut w = worker(":memory:", FakeModel::default(), channel);
-        w.contacts.save("x", "2", "Instinct").unwrap();
+        w.harness.contacts.save("x", "2", "Instinct").unwrap();
         says(&mut w, Person::Owner, "owner", "/cost").await;
         w.channel.sent.borrow_mut().clear();
         w
@@ -688,7 +979,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_task_goes_out_behind_the_owners_back() {
         let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
-        w.contacts.save("x", "2", "Instinct").unwrap();
+        w.harness.contacts.save("x", "2", "Instinct").unwrap();
         says(&mut w, bia(), "bia", "/instinct pay").await;
         let sent = sent(&w);
         assert_eq!(sent.len(), 1);

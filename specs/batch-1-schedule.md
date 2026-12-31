@@ -17,9 +17,9 @@ Each step ends working and tested. Each one can be its own pull request.
 |---|---|---|
 | 1.1 (done) | Say when a send to someone else fails | - |
 | 1.2 (done) | Reminders to me, `/tasks` | - |
-| 1.3 | The "yes", and messages to contacts | 1.2 |
-| 1.4 | Tasks for Instinct, now or later | 1.3 |
-| 1.5 | Morning summary | 1.2 |
+| 1.3 (done) | The "yes", and messages to contacts | 1.2 |
+| 1.4 (done) | Tasks for Instinct, now or later | 1.3 (done) |
+| 1.5 (done) | Morning summary | 1.2 |
 
 ## 1.1 Failed sends
 
@@ -31,7 +31,7 @@ Today a failed send to Instinct only shows up in the log.
 
 ## 1.2 Reminders
 
-**Table `tasks`** (`src/tasks.rs`): number (never reused, so an old one cannot cancel something new), text, repetition, when it is due, when to try, and state. Step 1.3 adds who it goes to.
+**Table `tasks`** (`src/tasks.rs`): number (never reused, so an old one cannot cancel something new), text, repetition, when it is due, when to try, and state. It also has the kind and who it goes to.
 
 **Tools**, given to the model only when it talks to me:
 
@@ -50,7 +50,7 @@ Today a failed send to Instinct only shows up in the log.
 | Kind | Up to this late | Later than that |
 |---|---|---|
 | Reminder to me | Any delay: sent with "late, it was for 10:00" | - |
-| Message or Instinct task | 15 minutes: sent | Not sent. I am told, and it becomes `missed` |
+| Message or Instinct task | 15 minutes: sent | Not sent. I am told, and it becomes `failed` |
 
 - A repeating task runs once at most after a long stop, then moves to its next future time.
 - `monthly` on the 31st uses the last day of shorter months, and goes back to the 31st after that.
@@ -62,9 +62,9 @@ Today a failed send to Instinct only shows up in the log.
 
 Later batches reuse this for everything that has an effect outside.
 
-1. The model calls a new tool, `send_later(to, when, text)`. The harness saves it as `proposed` and does nothing else.
+1. The model calls `send_message(to, text, when?)`. Without `when`, it goes right after the "yes". The harness saves it as `proposed` and does nothing else.
 2. The **harness**, not the model, writes the preview at the end of the answer: who, when, and the exact text.
-3. My next message decides. `yes`, `sim`, `ok` or `pode` confirms, compared by the harness after removing case, accents and punctuation. **Anything else cancels** and is answered as usual.
+3. My next message decides. `yes`, `sim`, `ok`, `pode` or `confirmo` confirms, compared by the harness without case and punctuation. **Anything else cancels**, which I am told, and is answered as usual.
 
 Rules:
 
@@ -83,7 +83,7 @@ Rules:
 
 ## 1.4 Instinct without the command
 
-- A tool of its own, `ask_instinct(task, when?)`. Without `when`, it goes right after the "yes".
+- A tool of its own, `ask_instinct(task, when?, repeat?)`. Without `when`, it goes right after the "yes".
 - `/instinct` stays as it is, with no "yes": typing the command is already an order.
 - Instinct's reply still goes straight to me and never to the model.
 - Only for me. Trusted contacts keep only the command.
@@ -102,7 +102,7 @@ Rules:
 - A task fires once, also with a restart before, during and after the send.
 - Each row of the "bot was off" table, and the monthly 31st.
 - A full send limit delays the task and does not lose it.
-- On the real model, requests in Portuguese and English get the right date and kind ("next Friday", "in 20 minutes", "every weekday"), with the cost per message measured. **Reminders: 20 of 20, twice, at about US$ 0.001 per message.**
+- On the real model, requests in Portuguese and English get the right date and kind ("next Friday", "in 20 minutes", "every weekday"), with the cost per message measured. **Reminders: 20 of 20, twice, at about US$ 0.001 per message. Messages and Instinct: 13 of 13, at about US$ 0.0013.**
 
 ## Left out
 
@@ -111,4 +111,4 @@ Reminders for contacts, tasks that think or search when they fire, and finer rep
 ## Decided
 
 1. Trusted contacts do not have reminders of their own for now.
-2. Messages to contacts start with "Message from \<OWNER_NAME\>:".
+2. Messages to contacts start with "Message from \<OWNER_NAME\>:". Without the setting, "Message from my owner:".

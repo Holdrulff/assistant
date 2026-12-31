@@ -35,7 +35,7 @@ pub async fn run(
     (per_hour, per_day): (NonZeroU32, NonZeroU32),
 ) -> Result<()> {
     let wake = Arc::new(Notify::new());
-    let contacts = Arc::new(Contacts::open(db_path)?);
+    let contacts = harness.contacts.clone();
     contacts.set_instinct(instinct.as_deref())?;
     let receiver = Receiver {
         owner,
@@ -79,7 +79,6 @@ pub async fn run(
     let worker = Worker {
         harness,
         inbox: Inbox::open(db_path)?,
-        contacts,
         channel: WhatsApp(bot.client()),
         pacer: Pacer::open(db_path, per_hour, per_day)?,
         failures: 0,
