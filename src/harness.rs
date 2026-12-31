@@ -86,6 +86,20 @@ impl<M: Model> Harness<M> {
             "{}\n\nYou run on the model {}. It is now {now} where your owner lives.",
             self.system_prompt, self.model_name
         );
+        text += "\n\nYou are a WhatsApp bot that reads and writes text only. You cannot see images, \
+                 audio or files, browse the internet, set reminders, write to other people or open the \
+                 phone or its address book. Never claim otherwise. Messages may take some seconds \
+                 to be answered, and you never write first.";
+        if *person == Person::Owner {
+            text += "\n\nYour owner can send these commands, each as a message of its own. The program \
+                     around you runs them, not you:\n\
+                     /cost - shows today's spending\n\
+                     /forget - erases this conversation for good\n\
+                     /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
+                     its replies back here\n\
+                     There are no other commands. You also answer the contacts saved on the bot's phone, \
+                     each in a separate conversation that you cannot see from here.";
+        }
         if let Person::Contact { name, .. } = person {
             text += &format!(
                 "\n\nYou are not talking to your owner now, but to {name}, one of their saved contacts. \
@@ -233,6 +247,23 @@ pub(crate) mod tests {
             assert!(text.contains(part), "{part} not in {text}");
         }
         assert!(!text.contains("saved contacts"));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_hears_about_the_commands() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        let ana = contact("5511911112222", "Ana");
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        h.handle(&ana, "hi").await.unwrap();
+        let calls = h.model.calls.borrow();
+        for command in ["/cost", "/forget", "/instinct"] {
+            assert!(calls[0][0].content.contains(command));
+            assert!(!calls[1][0].content.contains(command));
+        }
+        // Both must hear what it cannot do, or it makes things up.
+        for call in calls.iter() {
+            assert!(call[0].content.contains("cannot see images"));
+        }
     }
 
     #[test]

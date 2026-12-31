@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
             whatsapp::run(
                 harness,
                 owner,
+                config.instinct_number,
                 &config.db_path,
                 &config.session_path,
                 config.sends,

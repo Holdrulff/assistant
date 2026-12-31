@@ -50,6 +50,15 @@ pub fn without_ninth_digit(phone: &str) -> String {
     }
 }
 
+/// Digits of a full number, with country and area code.
+pub fn full_number(text: &str) -> Option<String> {
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    (10..=15).contains(&digits.len()).then_some(digits)
+}
+
+/// Id of the entry that comes from the settings, not from the phone.
+const CONFIGURED: &str = "settings";
+
 /// A copy of the address book on the bot's phone.
 pub struct Contacts {
     db: Mutex<Connection>,
@@ -84,9 +93,18 @@ impl Contacts {
         Ok(())
     }
 
+    /// The number from the settings. It wins over the address book, which may not have it.
+    pub fn set_instinct(&self, phone: Option<&str>) -> Result<()> {
+        match phone {
+            Some(phone) => self.save(CONFIGURED, phone, "Instinct"),
+            None => self.remove(CONFIGURED),
+        }
+    }
+
+    /// Whether the phone's address book was never loaded.
     pub fn is_empty(&self) -> Result<bool> {
-        let sql = "SELECT NOT EXISTS (SELECT 1 FROM contacts)";
-        Ok(self.db().query_row(sql, [], |row| row.get(0))?)
+        let sql = "SELECT NOT EXISTS (SELECT 1 FROM contacts WHERE id <> ?1)";
+        Ok(self.db().query_row(sql, [CONFIGURED], |row| row.get(0))?)
     }
 
     pub fn find(&self, phone: &str) -> Result<Option<Person>> {
@@ -98,8 +116,10 @@ impl Contacts {
     }
 
     fn first(&self, condition: &str, value: &str) -> Result<Option<Person>> {
-        let sql = format!("SELECT phone, name FROM contacts WHERE {condition} ORDER BY id LIMIT 1");
-        let found = self.db().query_row(&sql, [value], |row| {
+        let sql = format!(
+            "SELECT phone, name FROM contacts WHERE {condition} ORDER BY id <> ?2, id LIMIT 1"
+        );
+        let found = self.db().query_row(&sql, [value, CONFIGURED], |row| {
             Ok(Person::Contact {
                 phone: row.get(0)?,
                 name: row.get(1)?,
@@ -145,6 +165,23 @@ pub(crate) mod tests {
         assert_eq!(book.find("14155550100").unwrap().unwrap().name(), "Bobby");
         book.remove("a").unwrap();
         assert_eq!(book.find("14155550100").unwrap(), None);
+    }
+
+    #[test]
+    fn configured_instinct_wins_over_the_address_book() {
+        let book = Contacts::open(":memory:").unwrap();
+        book.set_instinct(Some("14155550100")).unwrap();
+        // The phone's address book must still be loaded.
+        assert!(book.is_empty().unwrap());
+        book.save("14155550100@s.whatsapp.net", "14155550100", "Travel bot")
+            .unwrap();
+        book.save("b", "2", "Instinct").unwrap();
+        assert!(book.find("14155550100").unwrap().unwrap().is_instinct());
+        assert_eq!(book.instinct().unwrap().unwrap().key(), "14155550100");
+
+        book.set_instinct(None).unwrap();
+        assert!(!book.find("14155550100").unwrap().unwrap().is_instinct());
+        assert_eq!(book.instinct().unwrap().unwrap().key(), "2");
     }
 
     #[test]

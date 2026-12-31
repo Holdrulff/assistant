@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
+use crate::contacts::full_number;
+
 /// Settings read from environment variables. Only the API key is required.
 pub struct Config {
     pub api_key: String,
@@ -15,6 +17,7 @@ pub struct Config {
     pub db_path: String,
     pub session_path: String,
     pub owner_number: String,
+    pub instinct_number: Option<String>,
     /// Most messages sent per hour and per day.
     pub sends: (NonZeroU32, NonZeroU32),
     pub limits: Limits,
@@ -54,6 +57,13 @@ impl Config {
             db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
             session_path: var(&lookup, "SESSION_PATH", "/data/whatsapp.db".into())?,
             owner_number: var(&lookup, "ALLOWED_WHATSAPP_NUMBER", String::new())?,
+            instinct_number: match var(&lookup, "INSTINCT_NUMBER", String::new())? {
+                text if text.is_empty() => None,
+                text => Some(
+                    full_number(&text)
+                        .context("INSTINCT_NUMBER needs the full number, with country code")?,
+                ),
+            },
             // Far above one person's chat, far below the volumes reported in bans.
             sends: (
                 var(&lookup, "MAX_SENDS_PER_HOUR", NonZeroU32::new(60).unwrap())?,
@@ -99,6 +109,15 @@ fn money(lookup: impl Fn(&str) -> Option<String>, name: &str, default: f64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instinct_number_is_optional_but_must_be_complete() {
+        let with = |number| load(&[("DEEPSEEK_API_KEY", "k"), ("INSTINCT_NUMBER", number)]);
+        assert_eq!(with("").unwrap().instinct_number, None);
+        let found = with("+1 (415) 555-0100").unwrap().instinct_number;
+        assert_eq!(found.as_deref(), Some("14155550100"));
+        assert!(with("555-0100").is_err());
+    }
 
     fn load(vars: &[(&str, &str)]) -> Result<Config> {
         Config::load(|name| {

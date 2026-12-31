@@ -14,7 +14,7 @@ use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, EventKin
 use whatsapp_rust::wacore::types::message::MessageSource;
 use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePolicy, WAPatchName};
 
-use crate::contacts::{Contacts, Person, without_ninth_digit};
+use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
 use crate::harness::Harness;
 use crate::inbox::{Inbox, Incoming};
 use crate::llm::Model;
@@ -28,12 +28,14 @@ const MAX_PER_CONTACT: u32 = 20;
 pub async fn run(
     harness: Harness<impl Model>,
     owner: Owner,
+    instinct: Option<String>,
     db_path: &str,
     session_path: &str,
     (per_hour, per_day): (NonZeroU32, NonZeroU32),
 ) -> Result<()> {
     let wake = Arc::new(Notify::new());
     let contacts = Arc::new(Contacts::open(db_path)?);
+    contacts.set_instinct(instinct.as_deref())?;
     let receiver = Receiver {
         owner,
         contacts: contacts.clone(),
@@ -285,12 +287,9 @@ pub struct Owner(String);
 
 impl Owner {
     pub fn parse(number: &str) -> Result<Self> {
-        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-        if !(10..=15).contains(&digits.len()) {
-            bail!(
-                "ALLOWED_WHATSAPP_NUMBER needs the full number, with country and area code (e.g. 5511987654321)"
-            );
-        }
+        let digits = full_number(number).context(
+            "ALLOWED_WHATSAPP_NUMBER needs the full number, with country and area code (e.g. 5511987654321)",
+        )?;
         Ok(Self(without_ninth_digit(&digits)))
     }
 

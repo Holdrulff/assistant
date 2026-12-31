@@ -139,7 +139,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
             }
             return Ok(Some(match self.contacts.instinct()? {
                 Some(instinct) => (format!("{}@s.whatsapp.net", instinct.key()), task),
-                None => (here, "There is no saved contact named Instinct.".into()),
+                None => (here, "There is no saved contact named Instinct. Save it on the bot's phone, or set INSTINCT_NUMBER.".into()),
             }));
         }
         let answer = self.harness.handle(person, &text).await;
