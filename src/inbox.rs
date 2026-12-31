@@ -123,8 +123,8 @@ pub(crate) mod tests {
     pub fn message(id: &str) -> Incoming {
         Incoming {
             id: id.into(),
-            chat: "dono".into(),
-            text: format!("texto {id}"),
+            chat: "owner".into(),
+            text: format!("text {id}"),
         }
     }
 

@@ -72,7 +72,7 @@ impl Memory {
         Ok(tx.commit()?)
     }
 
-    /// US$ spent today. The day turns at midnight UTC (21h in Brasília).
+    /// US$ spent today. The day turns at midnight UTC (9 pm in Brasilia).
     pub fn spent_today(&self) -> Result<f64> {
         Ok(self.db.query_row(
             "SELECT TOTAL(cost_usd) FROM usage WHERE day = CURRENT_DATE",

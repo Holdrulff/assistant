@@ -1,72 +1,72 @@
 # Personal WhatsApp AI Harness — MVP v0.1
 
-## 1. Objetivo
+## 1. Goal
 
-Implemente um assistente pessoal de IA com o qual eu possa conversar pelo meu WhatsApp particular. O harness deve rodar localmente no meu PC (Windows 11 com WSL2 e Docker), consumir a API do DeepSeek Flash e manter memória conversacional persistente.
+Implement a personal AI assistant I can talk to from my private WhatsApp. The harness must run locally on my PC (Windows 11 with WSL2 and Docker), use the DeepSeek Flash API and keep persistent conversational memory.
 
-A prioridade é obter uma conversa real de ponta a ponta o mais rapidamente possível. Não transforme este MVP em um SaaS ou em um sistema distribuído.
+The priority is a real end-to-end conversation as soon as possible. Do not turn this MVP into a SaaS or a distributed system.
 
-## 2. Arquitetura e decisões
+## 2. Architecture and decisions
 
 ```text
-Meu WhatsApp pessoal <-> WhatsApp Cloud API
+My personal WhatsApp <-> WhatsApp Cloud API
                                |
                         HTTPS webhook
                                |
                        Cloudflare Tunnel
                                |
-                  Harness local (FastAPI/Docker)
+                  Local harness (FastAPI/Docker)
                        |                |
                   SQLite          DeepSeek Flash API
 ```
 
-- **Python + FastAPI:** servidor HTTP e orquestração do harness.
-- **SQLite:** histórico, deduplicação básica e registro do consumo.
-- **DeepSeek Flash:** inferência remota via API compatível com OpenAI; base URL `https://api.deepseek.com`, modelo `deepseek-flash`. Não baixar nem executar os pesos do modelo localmente.
-- **Meta WhatsApp Cloud API:** usar o número de teste fornecido pela Meta como remetente do bot. Meu número particular será o destinatário autorizado.
-- **Cloudflare Tunnel:** publicar temporariamente o endpoint HTTPS local necessário para os webhooks; não publicar a porta do banco.
-- **Docker Compose:** iniciar o harness e manter o banco em volume persistente. O túnel pode rodar em separado para facilitar a configuração inicial.
+- **Python + FastAPI:** HTTP server and harness orchestration.
+- **SQLite:** history, basic deduplication and usage records.
+- **DeepSeek Flash:** remote inference through an OpenAI-compatible API; base URL `https://api.deepseek.com`, model `deepseek-flash`. Do not download or run the model weights locally.
+- **Meta WhatsApp Cloud API:** use the test number provided by Meta as the bot's sender. My private number will be the authorized recipient.
+- **Cloudflare Tunnel:** temporarily publish the local HTTPS endpoint the webhooks need; do not publish the database port.
+- **Docker Compose:** start the harness and keep the database in a persistent volume. The tunnel may run separately to make the first setup easier.
 
-## 3. Fluxo funcional
+## 3. Functional flow
 
-1. Envio uma mensagem de texto do meu WhatsApp pessoal ao número de teste da Meta.
-2. A Meta entrega um evento ao endpoint `POST /webhook`.
-3. O harness verifica a assinatura do payload bruto, valida o remetente autorizado, extrai as mensagens e registra cada evento em SQLite pelo ID único da Meta (`wamid`).
-4. O webhook responde rapidamente com HTTP 200 após a persistência; o processamento da inferência ocorre fora da requisição, por um worker simples dentro do próprio serviço.
-5. O worker recupera o contexto daquela conversa e monta o prompt usando o system prompt configurável e as últimas N mensagens (sugestão inicial: 12).
-6. Consulta o DeepSeek Flash uma vez por tentativa, com timeout, limite de saída e orçamento configuráveis.
-7. Registra a resposta e o uso de tokens. Envia a mensagem pelo endpoint oficial da Graph API.
-8. Registra o resultado do envio. Se uma tentativa falhar, aplica política de retry limitada e recupera mensagens pendentes ao reiniciar o container.
+1. I send a text message from my personal WhatsApp to Meta's test number.
+2. Meta delivers an event to the `POST /webhook` endpoint.
+3. The harness checks the signature of the raw payload, validates the authorized sender, extracts the messages and records each event in SQLite by Meta's unique ID (`wamid`).
+4. The webhook quickly answers HTTP 200 after saving; inference happens outside the request, in a simple worker inside the service itself.
+5. The worker loads the context of that conversation and builds the prompt from the configurable system prompt and the last N messages (initial suggestion: 12).
+6. It queries DeepSeek Flash once per attempt, with configurable timeout, output limit and budget.
+7. It records the answer and the token usage. It sends the message through the official Graph API endpoint.
+8. It records the result of the send. If an attempt fails, it applies a limited retry policy, and it recovers pending messages when the container restarts.
 
-Implemente a verificação do webhook `GET /webhook`: comparar `hub.verify_token` com o token configurado, conferir `hub.mode` e devolver `hub.challenge`.
+Implement the webhook check `GET /webhook`: compare `hub.verify_token` with the configured token, check `hub.mode` and return `hub.challenge`.
 
-## 4. Requisitos mínimos
+## 4. Minimum requirements
 
-- Aceitar somente mensagens de texto recebidas do número autorizado; ignorar notificações de status e tipos não suportados.
-- Verificar `X-Hub-Signature-256` com HMAC-SHA256 e comparação em tempo constante.
-- Persistir mensagens por conversa, identificando o remetente e o número do bot. Não misturar contextos.
-- Usar um índice UNIQUE para o ID da mensagem recebida e manter estados de processamento (`pending`, `processing`, `completed`, `failed`); não marcar como concluída antes do processamento.
-- Processar uma mensagem por vez no MVP, sem Redis, SQS ou locks distribuídos.
-- Enviar uma resposta por mensagem em condições normais. Não prometer entrega exatamente uma vez na API externa: uma falha após o envio pode tornar seu resultado incerto; registrar esse caso para inspeção em vez de reenviar cegamente.
-- Limitar o tamanho do contexto e da resposta; registrar tokens de entrada, saída e custo estimado com preços configuráveis.
-- Definir um teto diário inicial de inferência e fallback sem IA quando o limite for excedido. Contabilizar tentativas e reservar margem antes de cada inferência.
-- Nunca registrar tokens de acesso, chaves, assinaturas ou payloads integrais sensíveis nos logs. Não versionar segredos.
-- Disponibilizar `GET /health` e logs estruturados.
-- Tratar conteúdo de mensagens como dados não confiáveis. Nesta versão, o assistente não executa comandos no PC nem acessa arquivos, contas ou ferramentas externas.
+- Accept only text messages received from the authorized number; ignore status notifications and unsupported types.
+- Verify `X-Hub-Signature-256` with HMAC-SHA256 and a constant-time comparison.
+- Persist messages per conversation, identifying the sender and the bot's number. Do not mix contexts.
+- Use a UNIQUE index for the received message ID and keep processing states (`pending`, `processing`, `completed`, `failed`); do not mark a message as completed before it is processed.
+- Process one message at a time in the MVP, without Redis, SQS or distributed locks.
+- Send one answer per message under normal conditions. Do not promise exactly-once delivery on the external API: a failure after the send may leave its result unknown; record that case for inspection instead of resending blindly.
+- Limit the size of the context and the answer; record input tokens, output tokens and estimated cost with configurable prices.
+- Set an initial daily inference cap and a fallback without AI when the limit is exceeded. Count attempts and reserve a margin before each inference.
+- Never log access tokens, keys, signatures or full sensitive payloads. Do not commit secrets.
+- Provide `GET /health` and structured logs.
+- Treat message content as untrusted data. In this version, the assistant does not run commands on the PC or access files, accounts or external tools.
 
-## 5. Organização sugerida
+## 5. Suggested layout
 
 ```text
 personal-harness/
 ├── app/
-│   ├── main.py         # FastAPI, webhook e health check
-│   ├── harness.py      # processamento e montagem do contexto
-│   ├── whatsapp.py     # validação e envio via Meta
-│   ├── llm.py          # cliente DeepSeek e limites
-│   ├── memory.py       # SQLite e persistência
-│   └── config.py       # configuração via ambiente
+│   ├── main.py         # FastAPI, webhook and health check
+│   ├── harness.py      # processing and context building
+│   ├── whatsapp.py     # validation and sending through Meta
+│   ├── llm.py          # DeepSeek client and limits
+│   ├── memory.py       # SQLite and persistence
+│   └── config.py       # configuration from the environment
 ├── tests/
-├── data/               # volume local; não versionar
+├── data/               # local volume; do not commit
 ├── .env.example
 ├── .gitignore
 ├── Dockerfile
@@ -75,7 +75,7 @@ personal-harness/
 └── README.md
 ```
 
-Variáveis esperadas no `.env.example` (sem valores secretos):
+Variables expected in `.env.example` (without secret values):
 
 ```dotenv
 DEEPSEEK_API_KEY=
@@ -93,42 +93,42 @@ MAX_OUTPUT_TOKENS=512
 DAILY_BUDGET_USD=0.10
 ```
 
-O orçamento e os limites acima são valores iniciais sugeridos e editáveis. Verificar a versão suportada da Graph API, o formato atual da identidade do remetente e os preços do modelo na documentação antes de codificar.
+The budget and limits above are suggested, editable starting values. Check the supported Graph API version, the current format of the sender's identity and the model prices in the documentation before coding.
 
-## 6. Ordem de implementação (não pular etapas)
+## 6. Implementation order (do not skip steps)
 
-1. Criar o repositório, ambiente, Dockerfile e Compose.
-2. Implementar SQLite e o cliente DeepSeek; testar uma conversa local com provedor real opcional.
-3. Implementar webhook e testes com payloads sintéticos, usando modelos e sender mockados.
-4. Criar um app na Meta for Developers, adicionar WhatsApp e cadastrar meu número como destinatário de teste. Obter credenciais do ambiente de teste e preencher o `.env` localmente.
-5. Executar `docker compose up --build` e abrir um túnel local, por exemplo `cloudflared tunnel --url http://localhost:8000`.
-6. Configurar a URL HTTPS do túnel mais `/webhook` na Meta; validar o token e assinar os eventos de mensagens. A URL de um Quick Tunnel pode mudar a cada reinício.
-7. Enviar mensagem real ao número de teste e confirmar resposta no meu WhatsApp. Documentar os passos e a necessidade de renovar credenciais temporárias.
+1. Create the repository, environment, Dockerfile and Compose file.
+2. Implement SQLite and the DeepSeek client; test a local conversation, optionally with the real provider.
+3. Implement the webhook and tests with synthetic payloads, using mocked models and sender.
+4. Create an app on Meta for Developers, add WhatsApp and register my number as a test recipient. Get the test environment credentials and fill in `.env` locally.
+5. Run `docker compose up --build` and open a local tunnel, for example `cloudflared tunnel --url http://localhost:8000`.
+6. Set the tunnel's HTTPS URL plus `/webhook` on Meta; validate the token and subscribe to message events. A Quick Tunnel URL may change on every restart.
+7. Send a real message to the test number and confirm the answer on my WhatsApp. Document the steps and the need to renew temporary credentials.
 
-## 7. Critérios de aceite
+## 7. Acceptance criteria
 
-- Consigo subir o projeto com Docker Compose e apenas as credenciais do `.env`.
-- Recebo uma resposta real do DeepSeek no meu WhatsApp pessoal.
-- O assistente lembra informações de mensagens anteriores, inclusive após reiniciar o container.
-- Um webhook duplicado não cria outra resposta persistida; eventos pendentes são recuperáveis.
-- Mensagens de remetentes não autorizados não chegam ao modelo.
-- Falhas na API e orçamento esgotado produzem comportamento controlado.
-- O README explica configuração, execução, testes, custo e limitações atuais.
+- I can start the project with Docker Compose and only the credentials in `.env`.
+- I get a real DeepSeek answer on my personal WhatsApp.
+- The assistant remembers information from earlier messages, even after the container restarts.
+- A duplicate webhook does not create another persisted answer; pending events are recoverable.
+- Messages from unauthorized senders do not reach the model.
+- API failures and an exhausted budget produce controlled behavior.
+- The README explains setup, running, tests, cost and current limitations.
 
-## 8. Fora do escopo
+## 8. Out of scope
 
-Não implementar dashboard, frontend, Kubernetes, Terraform, SQS, Redis, PostgreSQL, RAG, banco vetorial, múltiplos agentes, automações no computador ou integração não oficial com sessões pessoais do WhatsApp.
+Do not implement a dashboard, frontend, Kubernetes, Terraform, SQS, Redis, PostgreSQL, RAG, vector database, multiple agents, computer automation or unofficial integration with personal WhatsApp sessions.
 
-Depois que o MVP estiver funcional, poderemos evoluir para memória em camadas (recente, resumo, fatos duráveis), ferramentas com autorização explícita, melhores controles de custo, observabilidade, filas e avaliações de resiliência.
+Once the MVP works, we can move on to layered memory (recent, summary, durable facts), tools with explicit authorization, better cost controls, observability, queues and resilience evaluations.
 
-## 9. Instrução ao Claude Code
+## 9. Instruction to Claude Code
 
-Inspecione o workspace e implemente o menor sistema funcional que atende aos critérios acima. Não apenas descreva o plano: crie os arquivos, execute os testes locais e documente os comandos. Use mocks para testar sem segredos ou custos; deixe as configurações reais da Meta e DeepSeek para serem preenchidas por mim. Não invente credenciais, não solicite que eu exponha segredos no chat e não adicione dependências ou infraestrutura desnecessárias. Se uma decisão não estiver especificada, escolha a alternativa mais simples e registre-a no README.
+Inspect the workspace and implement the smallest working system that meets the criteria above. Do not just describe the plan: create the files, run the tests locally and document the commands. Use mocks to test without secrets or costs; leave the real Meta and DeepSeek settings for me to fill in. Do not invent credentials, do not ask me to expose secrets in the chat and do not add unnecessary dependencies or infrastructure. If a decision is not specified, choose the simplest option and record it in the README.
 
-## 10. Referências oficiais
+## 10. Official references
 
 - DeepSeek — API: https://api-docs.deepseek.com/
-- DeepSeek — modelos e preços: https://api-docs.deepseek.com/quick_start/pricing/
+- DeepSeek — models and pricing: https://api-docs.deepseek.com/quick_start/pricing/
 - Meta — WhatsApp Cloud API, Get Started: https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started/
-- Meta — webhook de teste: https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/set-up-whatsapp-echo-bot
+- Meta — test webhook: https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/set-up-whatsapp-echo-bot
 - Cloudflare — Quick Tunnels: https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/

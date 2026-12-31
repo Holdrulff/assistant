@@ -45,7 +45,7 @@ impl Config {
             system_prompt: var(
                 &lookup,
                 "SYSTEM_PROMPT",
-                "Você é meu assistente pessoal. Responda em português, de forma curta e direta."
+                "You are my personal assistant. Always reply in the same language as the user's last message. Be short and direct."
                     .into(),
             )?,
             db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
@@ -66,7 +66,7 @@ impl Config {
             },
         };
         if config.api_key.is_empty() {
-            bail!("DEEPSEEK_API_KEY está vazia: preencha o arquivo .env");
+            bail!("DEEPSEEK_API_KEY is empty: fill in the .env file");
         }
         Ok(config)
     }
@@ -79,7 +79,7 @@ fn var<T: FromStr>(lookup: impl Fn(&str) -> Option<String>, name: &str, default:
             .trim()
             .parse()
             .ok()
-            .with_context(|| format!("valor inválido em {name}")),
+            .with_context(|| format!("invalid value in {name}")),
         _ => Ok(default),
     }
 }
@@ -88,7 +88,7 @@ fn var<T: FromStr>(lookup: impl Fn(&str) -> Option<String>, name: &str, default:
 fn money(lookup: impl Fn(&str) -> Option<String>, name: &str, default: f64) -> Result<f64> {
     let value = var(lookup, name, default)?;
     if !value.is_finite() || value < 0.0 {
-        bail!("valor inválido em {name}");
+        bail!("invalid value in {name}");
     }
     Ok(value)
 }
@@ -110,6 +110,12 @@ mod tests {
         assert_eq!(config.api_key, "k");
         assert_eq!(config.model, "deepseek-flash");
         assert_eq!(config.limits.daily_budget_usd, 0.10);
+    }
+
+    #[test]
+    fn default_prompt_follows_the_language_of_the_user() {
+        let prompt = load(&[("DEEPSEEK_API_KEY", "k")]).unwrap().system_prompt;
+        assert!(prompt.contains("same language as the user"), "{prompt}");
     }
 
     #[test]

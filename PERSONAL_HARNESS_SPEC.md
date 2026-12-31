@@ -1,107 +1,109 @@
-# Harness pessoal de IA no WhatsApp — v0.2
+# Personal AI harness on WhatsApp — v0.2
 
-Substitui a [v0.1](PERSONAL_HARNESS_SPEC.v0.1.md) (Python, Cloud API, túnel).
+Replaces [v0.1](PERSONAL_HARNESS_SPEC.v0.1.md) (Python, Cloud API, tunnel).
 
-## 1. Objetivo
+## 1. Goal
 
-Um assistente pessoal com quem eu converso pelo WhatsApp, com memória persistente e, depois, ferramentas: internet, documentos, GitHub e desenvolvimento de código em um workspace próprio.
+A personal assistant I talk to over WhatsApp, with persistent memory and, later, tools: internet, documents, GitHub and writing code in a workspace of its own.
 
-- Conversa só entre mim e ele. Ele usa **meu outro número**; eu escrevo do meu número principal.
-- Ele não lê minhas conversas pessoais. O número principal nunca é conectado ao harness.
-- Objetivo paralelo: aprender Rust. Etapas pequenas valem mais que velocidade.
+- The conversation is only between me and it. It uses **my other number**; I write from my main one.
+- It does not read my personal conversations. The main number is never linked to the harness.
+- Side goal: learn Rust. Small stages matter more than speed.
 
-## 2. Arquitetura
+## 2. Architecture
 
 ```text
-Eu (número principal) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
-                                          |      |
-                                       SQLite  Ferramentas
-                                                 |
-                                         Workspace (container)
+Me (main number) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
+                                     |      |
+                                  SQLite  Tools
+                                            |
+                                    Workspace (container)
 ```
 
-- **Canal:** recebe e envia mensagens. Terminal na etapa 1, WhatsApp na etapa 2. É a única parte que conhece o WhatsApp.
-- **Harness:** monta o contexto, chama o modelo, executa ferramentas permitidas e grava tudo.
-- **Workspace:** container separado, com uma pasta própria. O agente não acessa o resto do PC.
+- **Channel:** receives and sends messages. Terminal in stage 1, WhatsApp in stage 2. It is the only part that knows about WhatsApp.
+- **Harness:** builds the context, calls the model, runs allowed tools and saves everything.
+- **Workspace:** a separate container with its own folder. The agent cannot reach the rest of the PC.
 
-## 3. Decisões
+## 3. Decisions
 
-| Tema | Escolha | Motivo |
+| Topic | Choice | Why |
 |---|---|---|
-| Linguagem | Rust, 100% do harness | O modelo roda fora; aqui é HTTP, banco e um laço |
-| WhatsApp | `whatsapp-rust`, versão fixada | Fala direto com o WhatsApp, sem Node nem webhook |
-| Plano B do WhatsApp | Baileys 7.2.2 ou superior | Só troca o canal |
-| Modelo | `deepseek-flash` | Barato; modelo e preços ficam na configuração |
-| Banco | SQLite | Um usuário, um processo |
-| Quem escreve | Claude escreve e explica cada parte | Aprender Rust lendo |
-| Execução | Docker (Linux) | A biblioteca não garante suporte a Windows |
-| Código | OpenCode dentro do workspace | Já existe; não criar um agente de programação do zero |
+| Language | Rust, 100% of the harness | The model runs elsewhere; here it is HTTP, a database and a loop |
+| WhatsApp | `whatsapp-rust`, pinned version | Talks to WhatsApp directly, without Node or a webhook |
+| WhatsApp plan B | Baileys 7.2.2 or later | Only the channel changes |
+| Model | `deepseek-flash` | Cheap; model and prices are settings |
+| Reply language | Same as the user's last message | Set in the system prompt |
+| Project language | English | Code, messages, docs and reviews |
+| Database | SQLite | One user, one process |
+| Who writes | Claude writes and explains each part | Learn Rust by reading |
+| Runtime | Docker (Linux) | The library does not guarantee Windows support |
+| Coding | OpenCode inside the workspace | It already exists; do not build a coding agent from scratch |
 
-Descartados: Cloud API (paga por resposta para IA no Brasil e exige aprovação da Meta) e agente oficial do WhatsApp (não disponível na minha conta; reavaliar se aparecer).
+Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's approval) and WhatsApp's official agent (not available on my account; look again if it shows up).
 
-## 4. Riscos aceitos
+## 4. Accepted risks
 
-- `whatsapp-rust` é um cliente não oficial: pode violar os termos do WhatsApp e o número pode ser suspenso. Por isso, número secundário, sem mensagens em massa e sem iniciar conversa com terceiros.
-- A biblioteca ainda não chegou à 1.0 e pode mudar.
-- Tudo o que o modelo lê vai para a DeepSeek. Não enviar senhas nem dados sensíveis.
+- `whatsapp-rust` is an unofficial client: it may break WhatsApp's terms and the number may be suspended. Hence a secondary number, no bulk messages and never starting a conversation with other people.
+- The library has not reached 1.0 yet and may change.
+- Everything the model reads goes to DeepSeek. Do not send passwords or sensitive data.
 
-## 5. Requisitos
+## 5. Requirements
 
-### Mensagens
-- Responder apenas a mensagens diretas do meu número. Ignorar grupos, status e qualquer outro remetente antes de chegar ao modelo.
-- Gravar cada mensagem recebida com ID único antes de processar. Mensagem repetida não gera outra resposta.
-- Estados `pending`, `sending`, `completed`, `failed`. Pendentes são retomadas ao reiniciar; `sending` encontrado ao reiniciar vira `failed`, porque o resultado é incerto.
-- Processar uma mensagem por vez.
-- Se o resultado de um envio for incerto, registrar e não reenviar às cegas.
+### Messages
+- Answer only direct messages from my number. Ignore groups, status updates and any other sender before they reach the model.
+- Save each received message with a unique ID before processing it. A repeated message does not produce another answer.
+- States `pending`, `sending`, `completed`, `failed`. Pending messages are resumed on restart; a `sending` found on restart becomes `failed`, because the result is unknown.
+- Process one message at a time.
+- If the result of a send is unknown, record it and do not resend blindly.
 
-### Modelo e custo
-- Contexto: system prompt configurável mais as últimas N mensagens (inicial: 12).
-- Timeout, limite de saída e número máximo de passos de ferramenta por mensagem.
-- Registrar tokens e custo. Teto diário (inicial: US$ 0,10), verificado antes de cada chamada, com aviso quando acabar. O preço da DeepSeek dobra no horário de pico.
+### Model and cost
+- Context: a configurable system prompt plus the last N messages (initially 12).
+- Timeout, output limit and a maximum number of tool steps per message.
+- Record tokens and cost. Daily cap (initially US$ 0.10), checked before each call, with a notice when it runs out. DeepSeek's price doubles at peak hours.
 
-### Ferramentas e segurança
-- Tudo o que vem de páginas, arquivos e repositórios é dado não confiável, nunca instrução.
-- Lista fixa de ferramentas. Regras aplicadas no código do harness, não apenas no prompt.
-- Ações com efeito externo (push, abrir PR, publicar, enviar, apagar) exigem meu "sim" no WhatsApp para aquela ação específica.
-- Token do GitHub restrito aos repositórios escolhidos. O agente abre PR; o merge é meu.
-- O workspace não recebe a sessão do WhatsApp, o banco do harness nem o socket do Docker.
-- Segredos só no `.env`, fora do Git e dos logs. A pasta da sessão do WhatsApp também é segredo.
+### Tools and security
+- Everything that comes from pages, files and repositories is untrusted data, never an instruction.
+- A fixed list of tools. Rules are enforced in the harness code, not only in the prompt.
+- Actions with an outside effect (push, open a PR, publish, send, delete) need my "yes" on WhatsApp for that specific action.
+- GitHub token restricted to the chosen repositories. The agent opens the PR; the merge is mine.
+- The workspace does not get the WhatsApp session, the harness database or the Docker socket.
+- Secrets only in `.env`, out of Git and the logs. The WhatsApp session folder is also a secret.
 
-## 6. Etapas
+## 6. Stages
 
-Cada etapa termina funcionando e testada antes da próxima.
+Each stage ends working and tested before the next one starts.
 
-0. **Prova rápida (feita):** `whatsapp-rust` 0.9.0 compila no Docker, junto com `rusqlite` 0.43 (o 0.44 conflita). Nenhum número foi conectado.
-1. **Terminal (código pronto; falta conversar com a chave real):** conversa com o DeepSeek, memória em SQLite, teto de gasto.
-2. **WhatsApp (código pronto; falta escanear o QR):** login por QR com o outro número, filtro de remetente, deduplicação e retomada.
-3. **Internet e documentos:** laço de ferramentas, busca, leitura de páginas, Markdown para Word/PDF com `pandoc`.
-4. **GitHub e código:** workspace isolado, `git`, `gh`, OpenCode e confirmações.
+0. **Quick proof (done):** `whatsapp-rust` 0.9.0 compiles in Docker together with `rusqlite` 0.43 (0.44 conflicts). No number was linked.
+1. **Terminal (code ready; still to talk with the real key):** chat with DeepSeek, memory in SQLite, spending cap.
+2. **WhatsApp (code ready, number linked; still to confirm a real answer):** QR login with the other number, sender filter, deduplication and resuming.
+3. **Internet and documents:** tool loop, search, page reading, Markdown to Word/PDF with `pandoc`.
+4. **GitHub and code:** isolated workspace, `git`, `gh`, OpenCode and confirmations.
 
-## 7. Critérios de aceite (etapas 1 e 2)
+## 7. Acceptance criteria (stages 1 and 2)
 
-- Sobe com `docker compose up` e apenas o `.env`; o login por QR é feito uma vez e sobrevive a reinícios.
-- Recebo uma resposta real no meu WhatsApp.
-- Ele lembra mensagens anteriores, inclusive depois de reiniciar o container.
-- Mensagem duplicada não gera segunda resposta; pendentes são retomadas.
-- Remetente não autorizado e grupos nunca chegam ao modelo.
-- Falha da API e teto esgotado têm comportamento controlado.
-- Testes rodam sem segredos e sem custo, com modelo e canal falsos.
+- Starts with `docker compose up` and only the `.env`; the QR login is done once and survives restarts.
+- I get a real answer on my WhatsApp.
+- It remembers earlier messages, even after the container restarts.
+- A duplicate message does not produce a second answer; pending ones are resumed.
+- Unauthorized senders and groups never reach the model.
+- An API failure and an exhausted cap behave in a controlled way.
+- Tests run without secrets and without cost, with a fake model and channel.
 
-## 8. Fora do escopo
+## 8. Out of scope
 
-Dashboard, frontend, Kubernetes, Redis, PostgreSQL, banco vetorial, múltiplos usuários, múltiplos agentes e leitura das minhas conversas pessoais.
+Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple users, multiple agents and reading my personal conversations.
 
-**ERP do meu sogro:** projeto futuro e separado. Lá a IA fala com clientes, então deve usar a API oficial do WhatsApp, com número da empresa e sem as ferramentas deste agente (GitHub, workspace, internet livre). Daqui se aproveitam as ideias e, talvez, o núcleo; não generalizar nada agora por causa dele.
+**My father-in-law's ERP:** a future, separate project. There the AI talks to customers, so it must use WhatsApp's official API, with the company's number and without this agent's tools (GitHub, workspace, open internet). The ideas and maybe the core can be reused; do not generalize anything now because of it.
 
-## 9. Em aberto
+## 9. Open questions
 
-- Busca na web: a DeepSeek tem ferramentas próprias de busca e leitura de páginas. Avaliar primeiro na etapa 3.
-- Como o harness aciona o workspace sem o socket do Docker. Decidir na etapa 4.
+- Web search: DeepSeek has its own search and page reading tools. Evaluate them first in stage 3.
+- How the harness drives the workspace without the Docker socket. Decide in stage 4.
 
-## 10. Referências
+## 10. References
 
 - whatsapp-rust: https://github.com/oxidezap/whatsapp-rust
 - DeepSeek, API: https://api-docs.deepseek.com/
-- DeepSeek, preços: https://api-docs.deepseek.com/quick_start/pricing/
+- DeepSeek, pricing: https://api-docs.deepseek.com/quick_start/pricing/
 - Baileys: https://github.com/WhiskeySockets/Baileys
-- Meta, preço para provedores de IA: https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing/ai-providers
+- Meta, pricing for AI providers: https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing/ai-providers

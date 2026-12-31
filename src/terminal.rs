@@ -7,10 +7,10 @@ use crate::llm::Model;
 
 /// Chat without WhatsApp, to try things out.
 pub async fn run(mut harness: Harness<impl Model>) -> Result<()> {
-    println!("Pode falar. Para sair: /sair");
+    println!("Go ahead. To leave: /quit");
     let mut line = String::new();
     loop {
-        print!("\nvocê> ");
+        print!("\nyou> ");
         io::stdout().flush()?;
         line.clear();
         if io::stdin().read_line(&mut line)? == 0 {
@@ -18,11 +18,11 @@ pub async fn run(mut harness: Harness<impl Model>) -> Result<()> {
         }
         match line.trim() {
             "" => continue,
-            "/sair" => break,
+            "/quit" => break,
             question => match harness.handle(question).await {
                 Ok(answer) => println!("\nbot> {answer}"),
                 // One bad call must not end the chat.
-                Err(error) => eprintln!("\nerro> {error:#}"),
+                Err(error) => eprintln!("\nerror> {error:#}"),
             },
         }
     }
