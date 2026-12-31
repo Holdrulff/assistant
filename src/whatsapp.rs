@@ -40,7 +40,7 @@ pub async fn run(
         // Do not show the number as online all day long.
         .with_presence_policy(PresencePolicy::Manual)
         .on_qr_code(|code, _| async move { show_qr(&code) })
-        .on_connected(|_| async { println!("WhatsApp conectado.") })
+        .on_connected(|_| async { println!("WhatsApp connected.") })
         .on_event(move |event, _| {
             if let Some(reason) = alarm(&event) {
                 // Fails only when the bot is already stopping.
@@ -64,15 +64,15 @@ pub async fn run(
         biased;
         Some(reason) = troubles.recv() => {
             if let Err(error) = bot.shutdown().await.into_result() {
-                eprintln!("falha ao desligar: {error}");
+                eprintln!("failed to shut down: {error}");
             }
-            bail!("parei para proteger o número: {reason}")
+            bail!("stopped to protect the number: {reason}")
         }
-        outcome = &mut bot => bail!("a conexão com o WhatsApp terminou: {outcome:?}"),
+        outcome = &mut bot => bail!("the WhatsApp connection ended: {outcome:?}"),
         result = worker.run(wake) => result,
         result = stop_signal() => {
             result?;
-            println!("Desligando.");
+            println!("Shutting down.");
             bot.shutdown().await.into_result()?;
             Ok(())
         }
@@ -88,11 +88,9 @@ fn show_qr(code: &str) {
                 .dark_color(Dense1x2::Light)
                 .light_color(Dense1x2::Dark)
                 .build();
-            println!(
-                "\nNo WhatsApp do número do BOT: Aparelhos conectados > Conectar aparelho\n{image}"
-            );
+            println!("\nIn WhatsApp on the BOT's phone: Linked devices > Link a device\n{image}");
         }
-        Err(error) => eprintln!("não consegui desenhar o QR: {error}"),
+        Err(error) => eprintln!("could not draw the QR code: {error}"),
     }
 }
 
@@ -126,7 +124,7 @@ impl Channel for WhatsApp {
     }
 
     async fn send(&self, chat: &str, text: &str) -> Result<()> {
-        let chat: Jid = chat.parse().context("conversa com endereço inválido")?;
+        let chat: Jid = chat.parse().context("invalid chat address")?;
         self.0.send_text(&chat, text).await?;
         Ok(())
     }
@@ -163,7 +161,7 @@ impl InboundDurabilityHook for Receiver {
                     .add(&message)?;
                 self.wake.notify_one();
             } else if is_direct(source) {
-                eprintln!("Mensagem direta ignorada: não é texto ou não é do número autorizado.");
+                eprintln!("Direct message ignored: not text, or not from the allowed number.");
             }
         }
         Ok(())
@@ -178,7 +176,7 @@ impl Owner {
         let digits: String = number.chars().filter(char::is_ascii_digit).collect();
         if !(10..=15).contains(&digits.len()) {
             bail!(
-                "ALLOWED_WHATSAPP_NUMBER precisa do número completo, com país e DDD (ex.: 5511987654321)"
+                "ALLOWED_WHATSAPP_NUMBER needs the full number, with country and area code (e.g. 5511987654321)"
             );
         }
         Ok(Self(without_ninth_digit(&digits)))
@@ -203,30 +201,28 @@ fn without_ninth_digit(phone: &str) -> String {
 fn alarm(event: &Event) -> Option<String> {
     match event {
         Event::TemporaryBan(ban) => Some(format!(
-            "ban temporário ({}). Não ligue o bot antes de {} min",
+            "temporary ban ({}). Do not start the bot for {} min",
             ban.code,
             ban.expire.as_secs().div_ceil(60)
         )),
         Event::ConnectFailure(failure) if !failure.reason.should_reconnect() => Some(format!(
-            "o WhatsApp recusou a conexão ({:?})",
+            "WhatsApp refused the connection ({:?})",
             failure.reason
         )),
         Event::LoggedOut(logout) => Some(format!(
-            "o aparelho foi desconectado ({:?}). Veja o WhatsApp no celular do bot",
+            "the device was unlinked ({:?}). Check WhatsApp on the bot's phone",
             logout.reason
         )),
-        Event::ClientOutdated(_) => {
-            Some("o WhatsApp exige uma versão mais nova da biblioteca".into())
-        }
-        Event::StreamReplaced(_) => Some("a mesma sessão foi aberta em outro lugar".into()),
+        Event::ClientOutdated(_) => Some("WhatsApp requires a newer version of the library".into()),
+        Event::StreamReplaced(_) => Some("the same session was opened somewhere else".into()),
         Event::ReachoutTimelockUpdate(update) if update.state.is_active == Some(true) => {
-            Some("o WhatsApp restringiu a conta. Veja o aviso no celular do bot".into())
+            Some("WhatsApp restricted the account. Check the notice on the bot's phone".into())
         }
         // 463: refused because the account is restricted. The send itself reports success.
         Event::ServerAck(ack)
             if ack.class.as_deref() == Some("message") && ack.error.as_deref() == Some("463") =>
         {
-            Some("o WhatsApp recusou uma mensagem (463), sinal de restrição".into())
+            Some("WhatsApp refused a message (463), a sign of a restriction".into())
         }
         _ => None,
     }
@@ -299,7 +295,7 @@ mod tests {
     }
 
     fn receive_text(source: MessageSource) -> Option<Incoming> {
-        receive(source, Message::text("oi"))
+        receive(source, Message::text("hi"))
     }
 
     #[test]
@@ -307,7 +303,7 @@ mod tests {
         let expected = Incoming {
             id: "id1".into(),
             chat: format!("{OWNER}@s.whatsapp.net"),
-            text: "oi".into(),
+            text: "hi".into(),
         };
         assert_eq!(
             receive_text(direct(Jid::pn_device(OWNER, 7))),

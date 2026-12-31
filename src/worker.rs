@@ -9,7 +9,7 @@ use crate::inbox::{Inbox, State};
 use crate::llm::Model;
 use crate::pacer::Pacer;
 
-const APOLOGY: &str = "Não consegui responder agora. Tente de novo daqui a pouco.";
+const APOLOGY: &str = "I could not answer now. Try again in a little while.";
 
 /// Insisting while WhatsApp refuses messages is what turns a restriction into a ban.
 const MAX_FAILURES: u32 = 3;
@@ -48,7 +48,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
     fn recover(&self) -> Result<()> {
         let uncertain = self.inbox.fail_interrupted()?;
         if uncertain > 0 {
-            eprintln!("{uncertain} envio(s) interrompido(s): resultado incerto, não vou repetir");
+            eprintln!("{uncertain} interrupted send(s): result unknown, will not repeat");
         }
         Ok(())
     }
@@ -66,7 +66,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
             .handle(&message.text)
             .await
             .unwrap_or_else(|error| {
-                eprintln!("falha ao responder: {error:#}");
+                eprintln!("failed to answer: {error:#}");
                 APOLOGY.into()
             });
 
@@ -80,13 +80,13 @@ impl<M: Model, C: Channel> Worker<M, C> {
             }
             Err(error) => {
                 self.failures += 1;
-                eprintln!("falha no envio, não vou repetir: {error:#}");
+                eprintln!("failed to send, will not repeat: {error:#}");
                 State::Failed
             }
         };
         self.inbox.set_state(&message.id, state)?;
         if self.failures >= MAX_FAILURES {
-            bail!("{MAX_FAILURES} envios falharam seguidos: parei para proteger o número");
+            bail!("{MAX_FAILURES} sends failed in a row: stopped to protect the number");
         }
         Ok(true)
     }
@@ -96,7 +96,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         let seconds = self.pacer.wait(unix_now()?)?;
         if seconds > 60 {
             println!(
-                "Limite de envios atingido: próxima resposta em {} min.",
+                "Send limit reached: next answer in {} min.",
                 seconds.div_ceil(60)
             );
         }
@@ -175,12 +175,12 @@ mod tests {
 
         let sent = w.channel.sent.borrow();
         let expected = [
-            ("dono".into(), "resposta 1".into()),
-            ("dono".into(), "resposta 2".into()),
+            ("owner".into(), "answer 1".into()),
+            ("owner".into(), "answer 2".into()),
         ];
         assert_eq!(*sent, expected);
         let calls = w.harness.model.calls.borrow();
-        assert_eq!(calls[0].last().unwrap().content, "texto b");
+        assert_eq!(calls[0].last().unwrap().content, "text b");
         assert_eq!(w.inbox.state("a"), "completed");
     }
 

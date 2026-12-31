@@ -21,7 +21,7 @@ impl<M: Model> Harness<M> {
 
         let worst = self.worst_case(&messages);
         if self.memory.spent_today()? + worst > self.limits.daily_budget_usd {
-            return Ok("Não chamei a IA: isso passaria do teto de gasto de hoje.".into());
+            return Ok("I did not call the AI: it would go over today's budget.".into());
         }
 
         // Book first. If the call fails we may still be billed, so the booking stays.
@@ -73,7 +73,7 @@ pub(crate) mod tests {
             if self.fail {
                 bail!("fake failure");
             }
-            let text = format!("resposta {}", self.calls.borrow().len());
+            let text = format!("answer {}", self.calls.borrow().len());
             Ok(Reply {
                 text,
                 input_tokens: 10,
@@ -86,7 +86,7 @@ pub(crate) mod tests {
         Harness {
             model,
             memory: Memory::open(path).unwrap(),
-            system_prompt: "sistema".into(),
+            system_prompt: "system prompt".into(),
             limits: Limits {
                 history_messages: 4,
                 max_output_tokens: 100,
@@ -102,12 +102,12 @@ pub(crate) mod tests {
         let path = std::env::temp_dir().join(format!("assistant-test-{}.db", std::process::id()));
         let path = path.to_str().unwrap();
         harness(path, FakeModel::default(), 1.0)
-            .handle("meu nome é Ana")
+            .handle("my name is Ana")
             .await
             .unwrap();
 
         let mut restarted = harness(path, FakeModel::default(), 1.0);
-        restarted.handle("qual meu nome?").await.unwrap();
+        restarted.handle("what is my name?").await.unwrap();
         let sent = restarted.model.calls.borrow()[0].clone();
         drop(restarted);
         std::fs::remove_file(path).unwrap();
@@ -115,10 +115,10 @@ pub(crate) mod tests {
         assert_eq!(
             sent,
             [
-                Message::new("system", "sistema"),
-                Message::new("user", "meu nome é Ana"),
-                Message::new("assistant", "resposta 1"),
-                Message::new("user", "qual meu nome?"),
+                Message::new("system", "system prompt"),
+                Message::new("user", "my name is Ana"),
+                Message::new("assistant", "answer 1"),
+                Message::new("user", "what is my name?"),
             ]
         );
     }
@@ -131,20 +131,23 @@ pub(crate) mod tests {
         }
         let calls = h.model.calls.borrow();
         let sent: Vec<_> = calls[3].iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(sent, ["sistema", "b", "resposta 2", "c", "resposta 3", "d"]);
+        assert_eq!(
+            sent,
+            ["system prompt", "b", "answer 2", "c", "answer 3", "d"]
+        );
     }
 
     #[tokio::test]
     async fn over_budget_never_calls_the_model() {
         let mut h = harness(":memory:", FakeModel::default(), 0.000_001);
-        assert!(h.handle("oi").await.unwrap().contains("teto"));
+        assert!(h.handle("hi").await.unwrap().contains("budget"));
         assert!(h.model.calls.borrow().is_empty());
     }
 
     #[tokio::test]
     async fn success_books_the_real_cost() {
         let mut h = harness(":memory:", FakeModel::default(), 1.0);
-        h.handle("oi").await.unwrap();
+        h.handle("hi").await.unwrap();
         // 10 input tokens at US$ 1 + 5 output tokens at US$ 2, per million.
         assert!((h.memory.spent_today().unwrap() - 0.000_02).abs() < 1e-12);
     }
@@ -159,7 +162,7 @@ pub(crate) mod tests {
             },
             1.0,
         );
-        assert!(h.handle("oi").await.is_err());
+        assert!(h.handle("hi").await.is_err());
         assert!(h.memory.spent_today().unwrap() > 0.000_1);
         assert!(h.memory.recent(10).unwrap().is_empty());
     }

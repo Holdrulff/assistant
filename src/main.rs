@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     let harness = Harness {
         model: DeepSeek::new(&config)?,
         memory: Memory::open(&config.db_path)
-            .with_context(|| format!("não consegui abrir o banco em {}", config.db_path))?,
+            .with_context(|| format!("could not open the database at {}", config.db_path))?,
         system_prompt: config.system_prompt,
         limits: config.limits,
     };
@@ -41,6 +41,6 @@ async fn main() -> Result<()> {
             .await
         }
         Some("terminal") => terminal::run(harness).await,
-        Some(other) => bail!("modo desconhecido: {other}. Use sem nada (WhatsApp) ou \"terminal\""),
+        Some(other) => bail!("unknown mode: {other}. Use nothing (WhatsApp) or \"terminal\""),
     }
 }

@@ -55,27 +55,27 @@ impl Model for DeepSeek {
             }))
             .send()
             .await
-            .context("não consegui falar com a DeepSeek")?;
+            .context("could not reach DeepSeek")?;
 
         let status = response.status();
         if !status.is_success() {
-            bail!("a DeepSeek respondeu com erro {status}");
+            bail!("DeepSeek answered with error {status}");
         }
         let body: ApiResponse = response
             .json()
             .await
-            .context("resposta da DeepSeek em formato inesperado")?;
+            .context("unexpected format in the DeepSeek answer")?;
         let choice = body
             .choices
             .into_iter()
             .next()
-            .context("a DeepSeek não mandou resposta")?;
+            .context("DeepSeek sent no answer")?;
         let mut text = choice.message.content.unwrap_or_default();
         if text.trim().is_empty() {
-            bail!("a DeepSeek mandou uma resposta vazia");
+            bail!("DeepSeek sent an empty answer");
         }
         if choice.finish_reason == "length" {
-            text.push_str(" […resposta cortada no limite]");
+            text.push_str(" […answer cut at the limit]");
         }
         Ok(Reply {
             text,
@@ -157,14 +157,14 @@ mod tests {
     }
 
     async fn ask(model: &DeepSeek) -> Result<Reply> {
-        model.complete(&[Message::new("user", "oi")]).await
+        model.complete(&[Message::new("user", "hi")]).await
     }
 
     #[tokio::test]
     async fn sends_the_request_and_reads_the_reply() {
-        let (model, server) = serve("200 OK", &answer("olá", "stop"));
+        let (model, server) = serve("200 OK", &answer("hello", "stop"));
         let reply = ask(&model).await.unwrap();
-        assert_eq!(reply.text, "olá");
+        assert_eq!(reply.text, "hello");
         assert_eq!((reply.input_tokens, reply.output_tokens), (11, 3));
 
         let request = server.join().unwrap();
@@ -178,7 +178,7 @@ mod tests {
             body,
             json!({
                 "model": "test-model",
-                "messages": [{ "role": "user", "content": "oi" }],
+                "messages": [{ "role": "user", "content": "hi" }],
                 "max_tokens": 7,
                 "thinking": { "type": "disabled" },
             })
@@ -187,8 +187,8 @@ mod tests {
 
     #[tokio::test]
     async fn marks_a_cut_reply() {
-        let (model, _server) = serve("200 OK", &answer("começo", "length"));
-        assert!(ask(&model).await.unwrap().text.contains("cortada"));
+        let (model, _server) = serve("200 OK", &answer("beginning", "length"));
+        assert!(ask(&model).await.unwrap().text.contains("cut"));
     }
 
     #[tokio::test]
