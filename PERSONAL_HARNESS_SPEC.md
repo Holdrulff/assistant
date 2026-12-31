@@ -50,7 +50,7 @@ Descartados: Cloud API (paga por resposta para IA no Brasil e exige aprovação 
 ### Mensagens
 - Responder apenas a mensagens diretas do meu número. Ignorar grupos, status e qualquer outro remetente antes de chegar ao modelo.
 - Gravar cada mensagem recebida com ID único antes de processar. Mensagem repetida não gera outra resposta.
-- Estados `pending`, `processing`, `completed`, `failed`. Pendentes são retomadas ao reiniciar.
+- Estados `pending`, `sending`, `completed`, `failed`. Pendentes são retomadas ao reiniciar; `sending` encontrado ao reiniciar vira `failed`, porque o resultado é incerto.
 - Processar uma mensagem por vez.
 - Se o resultado de um envio for incerto, registrar e não reenviar às cegas.
 
@@ -73,7 +73,7 @@ Cada etapa termina funcionando e testada antes da próxima.
 
 0. **Prova rápida (feita):** `whatsapp-rust` 0.9.0 compila no Docker, junto com `rusqlite` 0.43 (o 0.44 conflita). Nenhum número foi conectado.
 1. **Terminal (código pronto; falta conversar com a chave real):** conversa com o DeepSeek, memória em SQLite, teto de gasto.
-2. **WhatsApp:** login por QR com o outro número, filtro de remetente, deduplicação e retomada.
+2. **WhatsApp (código pronto; falta escanear o QR):** login por QR com o outro número, filtro de remetente, deduplicação e retomada.
 3. **Internet e documentos:** laço de ferramentas, busca, leitura de páginas, Markdown para Word/PDF com `pandoc`.
 4. **GitHub e código:** workspace isolado, `git`, `gh`, OpenCode e confirmações.
 
@@ -95,7 +95,6 @@ Dashboard, frontend, Kubernetes, Redis, PostgreSQL, banco vetorial, múltiplos u
 
 ## 9. Em aberto
 
-- Como o WhatsApp identifica meu número na biblioteca (telefone ou ID interno), para o filtro. Verificar na etapa 2.
 - Busca na web: a DeepSeek tem ferramentas próprias de busca e leitura de páginas. Avaliar primeiro na etapa 3.
 - Como o harness aciona o workspace sem o socket do Docker. Decidir na etapa 4.
 

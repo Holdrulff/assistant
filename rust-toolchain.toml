@@ -1,0 +1,4 @@
+# whatsapp-rust 0.9 needs Rust 1.95 or newer. Keep in step with the Dockerfile.
+[toolchain]
+channel = "1.96"
+components = ["clippy", "rustfmt"]

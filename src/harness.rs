@@ -52,7 +52,7 @@ impl<M: Model> Harness<M> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
 
     use anyhow::bail;
@@ -62,9 +62,9 @@ mod tests {
 
     /// Records what it was asked. Costs nothing.
     #[derive(Default)]
-    struct FakeModel {
-        calls: RefCell<Vec<Vec<Message>>>,
-        fail: bool,
+    pub struct FakeModel {
+        pub calls: RefCell<Vec<Vec<Message>>>,
+        pub fail: bool,
     }
 
     impl Model for FakeModel {
@@ -82,7 +82,7 @@ mod tests {
         }
     }
 
-    fn harness(path: &str, model: FakeModel, daily_budget_usd: f64) -> Harness<FakeModel> {
+    pub fn harness(path: &str, model: FakeModel, daily_budget_usd: f64) -> Harness<FakeModel> {
         Harness {
             model,
             memory: Memory::open(path).unwrap(),

@@ -2,20 +2,33 @@
 
 [![CI](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml)
 
-Harness em Rust que conversa comigo usando o DeepSeek. Etapa atual: **1, conversa no terminal com memória**. O plano completo está em [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md).
+Harness em Rust que conversa comigo pelo WhatsApp usando o DeepSeek, com memória. Etapa atual: **2, WhatsApp**. O plano completo está em [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md).
+
+> Usa um cliente não oficial. Pode violar os termos do WhatsApp e o número pode ser suspenso. Conecte um número secundário, nunca o principal.
 
 ## Usar
 
-1. Copie `.env.example` para `.env` e preencha `DEEPSEEK_API_KEY`.
-2. Abra a conversa:
+1. Copie `.env.example` para `.env` e preencha:
+   - `DEEPSEEK_API_KEY`
+   - `ALLOWED_WHATSAPP_NUMBER`: o seu número principal, de onde você escreve. O bot só responde a ele.
+2. Suba e espere o QR aparecer:
 
 ```powershell
-docker compose run --rm --build assistant
+docker compose up --build
 ```
 
-Para sair: `/sair`. A conversa fica guardada e continua na próxima vez.
+3. No celular do **número do bot**: WhatsApp > Aparelhos conectados > Conectar aparelho. Escaneie o QR. Só é preciso uma vez.
+4. Do seu número principal, mande uma mensagem de texto para o número do bot.
 
-Para apagar toda a memória (não tem volta):
+Ctrl+C desliga. Para deixar em segundo plano, use `docker compose up -d`; para ver o que acontece, `docker compose logs -f`.
+
+Para conversar sem WhatsApp:
+
+```powershell
+docker compose run --rm assistant terminal
+```
+
+Para apagar a memória **e a conexão com o WhatsApp** (não tem volta):
 
 ```powershell
 docker compose down -v
@@ -33,7 +46,11 @@ docker build --target test --progress plain .
 
 | Arquivo | Faz |
 |---|---|
-| `src/main.rs` | Lê o terminal e mostra a resposta |
+| `src/main.rs` | Monta as peças e escolhe WhatsApp ou terminal |
+| `src/whatsapp.rs` | Conexão, QR e filtro de remetente |
+| `src/inbox.rs` | Caixa de entrada: cada mensagem recebida e seu estado |
+| `src/worker.rs` | Responde a caixa de entrada, uma por vez |
+| `src/terminal.rs` | Conversa sem WhatsApp |
 | `src/harness.rs` | Junta memória, modelo e teto de gasto |
 | `src/llm.rs` | Fala com a DeepSeek |
 | `src/memory.rs` | Mensagens e gastos em SQLite |
@@ -47,8 +64,17 @@ Os testes ficam no fim de cada arquivo. Os da memória estão em `harness.rs`, q
 - Antes de cada chamada, o pior custo possível é reservado; depois, trocado pelo real. Se a chamada falha, a reserva fica, porque a DeepSeek pode ter cobrado.
 - Os preços padrão são os de pico e ignoram o desconto de cache, então o gasto real tende a ser menor. Confira os [preços atuais](https://api-docs.deepseek.com/quick_start/pricing/).
 
+## O que acontece quando algo falha
+
+- **Mensagem repetida:** entra uma vez só.
+- **Programa caiu antes de responder:** a mensagem está gravada e é respondida quando ele volta.
+- **Programa caiu durante o envio:** não dá para saber se chegou. Fica como `failed` e não é reenviada, para não chegar em dobro.
+- **DeepSeek falhou:** você recebe um aviso curto; o detalhe fica no log.
+
 ## Limites atuais
 
-- Só terminal, sem WhatsApp e sem ferramentas.
+- Só mensagens de texto. Áudio, imagem e arquivo são ignorados.
+- Sem ferramentas ainda.
 - O modelo vê as últimas 12 mensagens. As antigas ficam no banco, mas ele não as lê.
-- Se uma chamada falha, a pergunta não é guardada: mande de novo.
+- Não volta sozinho quando o PC reinicia: rode `docker compose up -d`.
+- O banco e a conexão ficam sem criptografia no volume do Docker.

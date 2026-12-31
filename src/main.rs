@@ -1,21 +1,25 @@
 mod config;
 mod harness;
+mod inbox;
 mod llm;
 mod memory;
+mod terminal;
+mod whatsapp;
+mod worker;
 
-use std::io::{self, Write};
-
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use config::Config;
 use harness::Harness;
 use llm::DeepSeek;
 use memory::Memory;
+use whatsapp::Owner;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let config = Config::from_env()?;
-    let mut harness = Harness {
+    let harness = Harness {
         model: DeepSeek::new(&config)?,
         memory: Memory::open(&config.db_path)
             .with_context(|| format!("não consegui abrir o banco em {}", config.db_path))?,
@@ -23,25 +27,12 @@ async fn main() -> Result<()> {
         limits: config.limits,
     };
 
-    println!("Pode falar. Para sair: /sair");
-    let mut line = String::new();
-    loop {
-        print!("\nvocê> ");
-        io::stdout().flush()?;
-        line.clear();
-        if io::stdin().read_line(&mut line)? == 0 {
-            break; // Ctrl+D
+    match std::env::args().nth(1).as_deref() {
+        None => {
+            let owner = Owner::parse(&config.owner_number)?;
+            whatsapp::run(harness, owner, &config.db_path, &config.session_path).await
         }
-        match line.trim() {
-            "" => continue,
-            "/sair" => break,
-            question => match harness.handle(question).await {
-                Ok(answer) => println!("\nbot> {answer}"),
-                // One bad call must not end the chat.
-                Err(error) => eprintln!("\nerro> {error:#}"),
-            },
-        }
+        Some("terminal") => terminal::run(harness).await,
+        Some(other) => bail!("modo desconhecido: {other}. Use sem nada (WhatsApp) ou \"terminal\""),
     }
-    println!();
-    Ok(())
 }

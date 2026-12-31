@@ -10,6 +10,8 @@ pub struct Config {
     pub model: String,
     pub system_prompt: String,
     pub db_path: String,
+    pub session_path: String,
+    pub owner_number: String,
     pub limits: Limits,
 }
 
@@ -44,6 +46,8 @@ impl Config {
                     .into(),
             )?,
             db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
+            session_path: var(&lookup, "SESSION_PATH", "/data/whatsapp.db".into())?,
+            owner_number: var(&lookup, "ALLOWED_WHATSAPP_NUMBER", String::new())?,
             limits: Limits {
                 history_messages: var(&lookup, "MAX_HISTORY_MESSAGES", 12)?,
                 max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 512)?,

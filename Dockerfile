@@ -15,4 +15,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 RUN useradd --uid 10001 bot && mkdir /data && chown bot /data
 USER bot
 COPY --from=build /assistant /usr/local/bin/assistant
-CMD ["assistant"]
+ENTRYPOINT ["assistant"]
