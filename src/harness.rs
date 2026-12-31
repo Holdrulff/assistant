@@ -15,8 +15,9 @@ pub struct Harness<M: Model> {
 impl<M: Model> Harness<M> {
     /// Takes one message from the user and returns the text to send back.
     pub async fn handle(&mut self, question: &str) -> Result<String> {
-        let mut messages = vec![Message::new("system", &self.system_prompt)];
-        messages.extend(self.memory.recent(self.limits.history_messages)?);
+        let mut messages = self.memory.recent(self.limits.history_messages)?;
+        // After the history: placed before it, the model copied the language of old answers.
+        messages.push(Message::new("system", &self.system_prompt));
         messages.push(Message::new("user", question));
 
         let worst = self.worst_case(&messages);
@@ -115,9 +116,9 @@ pub(crate) mod tests {
         assert_eq!(
             sent,
             [
-                Message::new("system", "system prompt"),
                 Message::new("user", "my name is Ana"),
                 Message::new("assistant", "answer 1"),
+                Message::new("system", "system prompt"),
                 Message::new("user", "what is my name?"),
             ]
         );
@@ -133,7 +134,7 @@ pub(crate) mod tests {
         let sent: Vec<_> = calls[3].iter().map(|m| m.content.as_str()).collect();
         assert_eq!(
             sent,
-            ["system prompt", "b", "answer 2", "c", "answer 3", "d"]
+            ["b", "answer 2", "c", "answer 3", "system prompt", "d"]
         );
     }
 
