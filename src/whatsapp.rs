@@ -153,8 +153,10 @@ fn update_contacts(contacts: &Contacts, event: &Event) -> Result<()> {
             };
             match (phone, name) {
                 (Some(phone), Some(name)) => contacts.save(&id, phone.user_base(), name),
-                // No name means it is not saved. No phone means we could not recognize it.
-                _ => contacts.remove(&id),
+                // Some updates leave the phone out. Without a known one we could not recognize them.
+                (None, Some(name)) => contacts.rename(&id, name),
+                // No name means it is not saved.
+                (_, None) => contacts.remove(&id),
             }
         }
         Event::ContactRemoved(removed) => contacts.remove(&removed.jid.to_string()),
@@ -448,6 +450,25 @@ mod tests {
             .build();
         update_contacts(&book, &Event::ContactRemoved(removed)).unwrap();
         update_contacts(&book, &contact_update(bob, Some(" "), None)).unwrap();
+        assert!(book.is_empty().unwrap());
+    }
+
+    #[test]
+    fn rename_without_a_phone_keeps_the_contact() {
+        let book = Contacts::open(":memory:").unwrap();
+        let ann = Jid::lid("99887766554433");
+        let rename = |name| contact_update(ann.clone(), Some(name), None);
+        // Not known yet, and nothing to recognize them by.
+        update_contacts(&book, &rename("Ann")).unwrap();
+        assert!(book.is_empty().unwrap());
+
+        let phone = Some(Jid::pn("14155550101"));
+        update_contacts(&book, &contact_update(ann.clone(), Some("Ann"), phone)).unwrap();
+        update_contacts(&book, &rename("Annie")).unwrap();
+        let found = book.find("14155550101").unwrap().expect("still saved");
+        assert_eq!(found.name(), "Annie");
+
+        update_contacts(&book, &rename(" ")).unwrap();
         assert!(book.is_empty().unwrap());
     }
 

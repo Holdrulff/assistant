@@ -87,6 +87,13 @@ impl Contacts {
         Ok(())
     }
 
+    /// Does nothing when the entry is unknown.
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        self.db()
+            .execute("UPDATE contacts SET name = ?2 WHERE id = ?1", [id, name])?;
+        Ok(())
+    }
+
     pub fn remove(&self, id: &str) -> Result<()> {
         self.db()
             .execute("DELETE FROM contacts WHERE id = ?1", [id])?;
