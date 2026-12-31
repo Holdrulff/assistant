@@ -108,3 +108,100 @@ struct Usage {
     prompt_tokens: u32,
     completion_tokens: u32,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    use super::*;
+
+    /// Local server that answers one request and hands back what it received.
+    fn serve(status: &str, body: &str) -> (DeepSeek, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            // The JSON we send ends with "}" and nothing follows it.
+            while !request.ends_with(b"}") {
+                let read = socket.read(&mut chunk).unwrap();
+                assert!(read > 0, "request ended early");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let model = DeepSeek {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            url,
+            api_key: "secret-key".into(),
+            model: "test-model".into(),
+            max_tokens: 7,
+        };
+        (model, server)
+    }
+
+    fn answer(content: &str, finish_reason: &str) -> String {
+        json!({
+            "choices": [{ "message": { "content": content }, "finish_reason": finish_reason }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 3 },
+        })
+        .to_string()
+    }
+
+    async fn ask(model: &DeepSeek) -> Result<Reply> {
+        model.complete(&[Message::new("user", "oi")]).await
+    }
+
+    #[tokio::test]
+    async fn sends_the_request_and_reads_the_reply() {
+        let (model, server) = serve("200 OK", &answer("olá", "stop"));
+        let reply = ask(&model).await.unwrap();
+        assert_eq!(reply.text, "olá");
+        assert_eq!((reply.input_tokens, reply.output_tokens), (11, 3));
+
+        let request = server.join().unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.to_lowercase()
+                .contains("authorization: bearer secret-key")
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "test-model",
+                "messages": [{ "role": "user", "content": "oi" }],
+                "max_tokens": 7,
+                "thinking": { "type": "disabled" },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn marks_a_cut_reply() {
+        let (model, _server) = serve("200 OK", &answer("começo", "length"));
+        assert!(ask(&model).await.unwrap().text.contains("cortada"));
+    }
+
+    #[tokio::test]
+    async fn empty_reply_is_an_error() {
+        let (model, _server) = serve("200 OK", &answer(" ", "stop"));
+        assert!(ask(&model).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn http_error_shows_the_status_but_not_the_key() {
+        let (model, _server) = serve("401 Unauthorized", r#"{"error":"secret-key"}"#);
+        let error = format!("{:#}", ask(&model).await.err().unwrap());
+        assert!(error.contains("401"));
+        assert!(!error.contains("secret-key"));
+    }
+}

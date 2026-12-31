@@ -24,23 +24,33 @@ pub struct Limits {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        Self::load(|name| env::var(name).ok())
+    }
+
+    /// `lookup` finds a variable by name. Tests pass a fake one.
+    fn load(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let config = Self {
-            api_key: var("DEEPSEEK_API_KEY", String::new())?,
-            base_url: var("DEEPSEEK_BASE_URL", "https://api.deepseek.com".into())?,
-            model: var("DEEPSEEK_MODEL", "deepseek-flash".into())?,
+            api_key: var(&lookup, "DEEPSEEK_API_KEY", String::new())?,
+            base_url: var(
+                &lookup,
+                "DEEPSEEK_BASE_URL",
+                "https://api.deepseek.com".into(),
+            )?,
+            model: var(&lookup, "DEEPSEEK_MODEL", "deepseek-flash".into())?,
             system_prompt: var(
+                &lookup,
                 "SYSTEM_PROMPT",
                 "Você é meu assistente pessoal. Responda em português, de forma curta e direta."
                     .into(),
             )?,
-            db_path: var("SQLITE_PATH", "/data/harness.db".into())?,
+            db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
             limits: Limits {
-                history_messages: var("MAX_HISTORY_MESSAGES", 12)?,
-                max_output_tokens: var("MAX_OUTPUT_TOKENS", 512)?,
-                daily_budget_usd: var("DAILY_BUDGET_USD", 0.10)?,
+                history_messages: var(&lookup, "MAX_HISTORY_MESSAGES", 12)?,
+                max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 512)?,
+                daily_budget_usd: money(&lookup, "DAILY_BUDGET_USD", 0.10)?,
                 // Peak prices, so the budget never undercounts.
-                input_price: var("INPUT_PRICE_USD", 0.30)?,
-                output_price: var("OUTPUT_PRICE_USD", 1.20)?,
+                input_price: money(&lookup, "INPUT_PRICE_USD", 0.30)?,
+                output_price: money(&lookup, "OUTPUT_PRICE_USD", 1.20)?,
             },
         };
         if config.api_key.is_empty() {
@@ -51,13 +61,75 @@ impl Config {
 }
 
 /// Reads a variable and converts it. Missing or empty means the default.
-fn var<T: FromStr>(name: &str, default: T) -> Result<T> {
-    match env::var(name) {
-        Ok(text) if !text.trim().is_empty() => text
+fn var<T: FromStr>(lookup: impl Fn(&str) -> Option<String>, name: &str, default: T) -> Result<T> {
+    match lookup(name) {
+        Some(text) if !text.trim().is_empty() => text
             .trim()
             .parse()
             .ok()
             .with_context(|| format!("valor inválido em {name}")),
         _ => Ok(default),
+    }
+}
+
+/// NaN, infinity or a negative number would silently disable the daily budget.
+fn money(lookup: impl Fn(&str) -> Option<String>, name: &str, default: f64) -> Result<f64> {
+    let value = var(lookup, name, default)?;
+    if !value.is_finite() || value < 0.0 {
+        bail!("valor inválido em {name}");
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(vars: &[(&str, &str)]) -> Result<Config> {
+        Config::load(|name| {
+            let found = vars.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn only_the_key_is_required() {
+        let config = load(&[("DEEPSEEK_API_KEY", " k "), ("DEEPSEEK_MODEL", "")]).unwrap();
+        assert_eq!(config.api_key, "k");
+        assert_eq!(config.model, "deepseek-flash");
+        assert_eq!(config.limits.daily_budget_usd, 0.10);
+    }
+
+    #[test]
+    fn missing_key_is_an_error() {
+        assert!(load(&[]).is_err());
+    }
+
+    #[test]
+    fn values_override_defaults() {
+        let config = load(&[("DEEPSEEK_API_KEY", "k"), ("MAX_HISTORY_MESSAGES", "3")]).unwrap();
+        assert_eq!(config.limits.history_messages, 3);
+    }
+
+    #[test]
+    fn bad_number_names_the_variable() {
+        let error = load(&[("DEEPSEEK_API_KEY", "k"), ("MAX_OUTPUT_TOKENS", "abc")]);
+        assert!(
+            error
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("MAX_OUTPUT_TOKENS")
+        );
+    }
+
+    #[test]
+    fn money_values_that_would_disable_the_budget_are_errors() {
+        for name in ["DAILY_BUDGET_USD", "INPUT_PRICE_USD", "OUTPUT_PRICE_USD"] {
+            for value in ["NaN", "inf", "-1"] {
+                let result = load(&[("DEEPSEEK_API_KEY", "k"), (name, value)]);
+                assert!(result.is_err(), "{name}={value} was accepted");
+            }
+        }
     }
 }

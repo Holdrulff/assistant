@@ -1,5 +1,7 @@
 # Assistente pessoal
 
+[![CI](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml)
+
 Harness em Rust que conversa comigo usando o DeepSeek. Etapa atual: **1, conversa no terminal com memória**. O plano completo está em [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md).
 
 ## Usar
@@ -21,7 +23,7 @@ docker compose down -v
 
 ## Testar
 
-Sem chave e sem custo, com um modelo falso:
+Sem chave e sem custo, com modelo e servidor falsos. O GitHub roda o mesmo a cada push, mais formatação e `clippy`.
 
 ```powershell
 docker build --target test --progress plain .
@@ -32,10 +34,12 @@ docker build --target test --progress plain .
 | Arquivo | Faz |
 |---|---|
 | `src/main.rs` | Lê o terminal e mostra a resposta |
-| `src/harness.rs` | Junta memória, modelo e teto de gasto; contém os testes |
+| `src/harness.rs` | Junta memória, modelo e teto de gasto |
 | `src/llm.rs` | Fala com a DeepSeek |
 | `src/memory.rs` | Mensagens e gastos em SQLite |
 | `src/config.rs` | Lê as configurações do ambiente |
+
+Os testes ficam no fim de cada arquivo. Os da memória estão em `harness.rs`, que a usa de verdade.
 
 ## Custo
 
