@@ -7,6 +7,7 @@ mod llm;
 mod memory;
 mod pacer;
 mod terminal;
+mod tools;
 mod whatsapp;
 mod worker;
 
