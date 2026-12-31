@@ -1,27 +1,71 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::config::Limits;
+use crate::contacts::Person;
 use crate::llm::Model;
 use crate::memory::{Memory, Message};
+
+/// Orders only the owner can give. They never reach the model.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Cost,
+    Forget,
+    /// A task for Instinct.
+    Instinct(String),
+}
+
+impl Command {
+    pub fn parse(person: &Person, text: &str) -> Option<Self> {
+        if *person != Person::Owner {
+            return None;
+        }
+        let (word, rest) = match text.trim().split_once(char::is_whitespace) {
+            Some((word, rest)) => (word, rest.trim()),
+            None => (text.trim(), ""),
+        };
+        match word.to_lowercase().as_str() {
+            "/cost" if rest.is_empty() => Some(Self::Cost),
+            "/forget" if rest.is_empty() => Some(Self::Forget),
+            "/instinct" => Some(Self::Instinct(rest.into())),
+            _ => None,
+        }
+    }
+}
 
 /// Joins memory and model. Knows nothing about terminal or WhatsApp.
 pub struct Harness<M: Model> {
     pub model: M,
     pub memory: Memory,
     pub system_prompt: String,
+    /// Told to the model, which does not know its own name.
+    pub model_name: String,
+    pub utc_offset: String,
     pub limits: Limits,
 }
 
 impl<M: Model> Harness<M> {
-    /// Takes one message from the user and returns the text to send back.
-    pub async fn handle(&mut self, question: &str) -> Result<String> {
-        let mut messages = self.memory.recent(self.limits.history_messages)?;
+    /// Takes one message and returns the text to send back.
+    pub async fn handle(&mut self, person: &Person, question: &str) -> Result<String> {
+        match Command::parse(person, question) {
+            Some(Command::Cost) => return self.spending(),
+            Some(Command::Forget) => {
+                let count = self.memory.forget(person)?;
+                return Ok(format!("Forgot our conversation ({count} messages)."));
+            }
+            Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
+            None => {}
+        }
+
+        let mut messages = self.memory.recent(person, self.limits.history_messages)?;
         // After the history: placed before it, the model copied the language of old answers.
-        messages.push(Message::new("system", &self.system_prompt));
+        messages.push(Message::new("system", &self.instructions(person)?));
         messages.push(Message::new("user", question));
 
         let worst = self.worst_case(&messages);
-        if self.memory.spent_today()? + worst > self.limits.daily_budget_usd {
+        if self.memory.spent_today()? + worst > self.budget(person) {
+            if *person != Person::Owner {
+                bail!("the part of today's budget open to contacts is over");
+            }
             return Ok("I did not call the AI: it would go over today's budget.".into());
         }
 
@@ -32,8 +76,40 @@ impl<M: Model> Harness<M> {
         self.memory
             .settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
 
-        self.memory.save_turn(question, &reply.text)?;
+        self.memory.save_turn(person, question, &reply.text)?;
         Ok(reply.text)
+    }
+
+    fn instructions(&self, person: &Person) -> Result<String> {
+        let now = self.memory.local_time(&self.utc_offset)?;
+        let mut text = format!(
+            "{}\n\nYou run on the model {}. It is now {now} where your owner lives.",
+            self.system_prompt, self.model_name
+        );
+        if let Person::Contact { name, .. } = person {
+            text += &format!(
+                "\n\nYou are not talking to your owner now, but to {name}, one of their saved contacts. \
+                 If asked, say you are your owner's AI assistant. You know nothing private about your \
+                 owner, and you must not promise or decide anything on their behalf."
+            );
+        }
+        Ok(text)
+    }
+
+    /// Contacts share half of the day's budget, so they cannot leave the owner without answers.
+    fn budget(&self, person: &Person) -> f64 {
+        match person {
+            Person::Owner => self.limits.daily_budget_usd,
+            Person::Contact { .. } => self.limits.daily_budget_usd / 2.0,
+        }
+    }
+
+    fn spending(&self) -> Result<String> {
+        Ok(format!(
+            "Spent today: US$ {:.4} of {:.2}.",
+            self.memory.spent_today()?,
+            self.limits.daily_budget_usd
+        ))
     }
 
     fn cost(&self, input_tokens: u32, output_tokens: u32) -> f64 {
@@ -56,9 +132,9 @@ impl<M: Model> Harness<M> {
 pub(crate) mod tests {
     use std::cell::RefCell;
 
-    use anyhow::bail;
-
     use super::*;
+    use crate::contacts::tests::contact;
+    use crate::inbox::tests::TempDb;
     use crate::llm::Reply;
 
     /// Records what it was asked. Costs nothing.
@@ -88,6 +164,8 @@ pub(crate) mod tests {
             model,
             memory: Memory::open(path).unwrap(),
             system_prompt: "system prompt".into(),
+            model_name: "fake-model".into(),
+            utc_offset: "-03:00".into(),
             limits: Limits {
                 history_messages: 4,
                 max_output_tokens: 100,
@@ -103,13 +181,18 @@ pub(crate) mod tests {
         let path = std::env::temp_dir().join(format!("assistant-test-{}.db", std::process::id()));
         let path = path.to_str().unwrap();
         harness(path, FakeModel::default(), 1.0)
-            .handle("my name is Ana")
+            .handle(&Person::Owner, "my name is Ana")
             .await
             .unwrap();
 
         let mut restarted = harness(path, FakeModel::default(), 1.0);
-        restarted.handle("what is my name?").await.unwrap();
-        let sent = restarted.model.calls.borrow()[0].clone();
+        restarted
+            .handle(&Person::Owner, "what is my name?")
+            .await
+            .unwrap();
+        let mut sent = restarted.model.calls.borrow()[0].clone();
+        let instructions = sent.remove(2);
+        assert_eq!(instructions.role, "system");
         drop(restarted);
         std::fs::remove_file(path).unwrap();
 
@@ -118,7 +201,6 @@ pub(crate) mod tests {
             [
                 Message::new("user", "my name is Ana"),
                 Message::new("assistant", "answer 1"),
-                Message::new("system", "system prompt"),
                 Message::new("user", "what is my name?"),
             ]
         );
@@ -128,27 +210,126 @@ pub(crate) mod tests {
     async fn sends_only_the_newest_history() {
         let mut h = harness(":memory:", FakeModel::default(), 1.0);
         for text in ["a", "b", "c", "d"] {
-            h.handle(text).await.unwrap();
+            h.handle(&Person::Owner, text).await.unwrap();
         }
         let calls = h.model.calls.borrow();
-        let sent: Vec<_> = calls[3].iter().map(|m| m.content.as_str()).collect();
+        let sent: Vec<_> = calls[3]
+            .iter()
+            .filter(|m| m.role != "system")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(sent, ["b", "answer 2", "c", "answer 3", "d"]);
+    }
+
+    #[tokio::test]
+    async fn model_knows_its_name_and_the_date() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        let today = h.memory.local_time("-03:00").unwrap();
+        let (date, _) = today.rsplit_once(' ').unwrap();
+        let calls = h.model.calls.borrow();
+        let text = &calls[0][0].content;
+        for part in ["system prompt", "fake-model", date] {
+            assert!(text.contains(part), "{part} not in {text}");
+        }
+        assert!(!text.contains("saved contacts"));
+    }
+
+    #[test]
+    fn bad_time_zone_is_an_error() {
+        let memory = Memory::open(":memory:").unwrap();
+        assert!(memory.local_time("Brasilia").is_err());
+    }
+
+    #[tokio::test]
+    async fn people_never_see_each_others_messages() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        let ana = contact("5511911112222", "Ana");
+        h.handle(&Person::Owner, "owner secret").await.unwrap();
+        h.handle(&ana, "ana secret").await.unwrap();
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        let calls = h.model.calls.borrow();
+        let has = |call: usize, text: &str| calls[call].iter().any(|m| m.content.contains(text));
+        assert!(!has(1, "owner secret"));
+        assert!(has(1, "to Ana, one of their saved contacts"));
+        assert!(has(2, "owner secret"));
+        assert!(!has(2, "ana secret"));
+    }
+
+    #[tokio::test]
+    async fn contacts_use_at_most_half_of_the_budget() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        h.memory.reserve(0.6).unwrap();
+        let ana = contact("5511911112222", "Ana");
+        assert!(h.handle(&ana, "hi").await.is_err());
+        assert!(h.model.calls.borrow().is_empty());
+        assert_eq!(h.handle(&Person::Owner, "hi").await.unwrap(), "answer 1");
+    }
+
+    #[tokio::test]
+    async fn owner_commands_skip_the_model() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        let ana = contact("5511911112222", "Ana");
+        h.handle(&ana, "hi").await.unwrap();
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        let cost = h.handle(&Person::Owner, " /COST ").await.unwrap();
+        assert_eq!(cost, "Spent today: US$ 0.0000 of 1.00.");
+        h.handle(&Person::Owner, "/forget").await.unwrap();
+        assert!(h.memory.recent(&Person::Owner, 10).unwrap().is_empty());
+        assert_eq!(h.memory.recent(&ana, 10).unwrap().len(), 2);
+        assert_eq!(h.model.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn only_the_owner_gives_commands() {
+        let ana = contact("5511911112222", "Ana");
+        for text in ["/cost", "/forget", "/instinct pay the bill"] {
+            assert_eq!(Command::parse(&ana, text), None);
+            assert!(Command::parse(&Person::Owner, text).is_some());
+        }
+        for text in ["cost", "/costly", "/forget it", "/unknown", ""] {
+            assert_eq!(Command::parse(&Person::Owner, text), None, "{text}");
+        }
         assert_eq!(
-            sent,
-            ["b", "answer 2", "c", "answer 3", "system prompt", "d"]
+            Command::parse(&Person::Owner, "/Instinct  book a table\nfor two "),
+            Some(Command::Instinct("book a table\nfor two".into()))
         );
+    }
+
+    #[test]
+    fn messages_from_before_contacts_belong_to_the_owner() {
+        let file = TempDb::new("old-messages");
+        let old = rusqlite::Connection::open(&file.0).unwrap();
+        old.execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, role TEXT NOT NULL,
+                 content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+             INSERT INTO messages (role, content) VALUES ('user', 'old');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let memory = Memory::open(&file.0).unwrap();
+            let kept = memory.recent(&Person::Owner, 10).unwrap();
+            assert_eq!(kept, [Message::new("user", "old")]);
+        }
     }
 
     #[tokio::test]
     async fn over_budget_never_calls_the_model() {
         let mut h = harness(":memory:", FakeModel::default(), 0.000_001);
-        assert!(h.handle("hi").await.unwrap().contains("budget"));
+        assert!(
+            h.handle(&Person::Owner, "hi")
+                .await
+                .unwrap()
+                .contains("budget")
+        );
         assert!(h.model.calls.borrow().is_empty());
     }
 
     #[tokio::test]
     async fn success_books_the_real_cost() {
         let mut h = harness(":memory:", FakeModel::default(), 1.0);
-        h.handle("hi").await.unwrap();
+        h.handle(&Person::Owner, "hi").await.unwrap();
         // 10 input tokens at US$ 1 + 5 output tokens at US$ 2, per million.
         assert!((h.memory.spent_today().unwrap() - 0.000_02).abs() < 1e-12);
     }
@@ -163,8 +344,8 @@ pub(crate) mod tests {
             },
             1.0,
         );
-        assert!(h.handle("hi").await.is_err());
+        assert!(h.handle(&Person::Owner, "hi").await.is_err());
         assert!(h.memory.spent_today().unwrap() > 0.000_1);
-        assert!(h.memory.recent(10).unwrap().is_empty());
+        assert!(h.memory.recent(&Person::Owner, 10).unwrap().is_empty());
     }
 }

@@ -10,6 +10,8 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub system_prompt: String,
+    /// The owner's time zone, like "-03:00".
+    pub utc_offset: String,
     pub db_path: String,
     pub session_path: String,
     pub owner_number: String,
@@ -48,6 +50,7 @@ impl Config {
                 "You are my personal assistant. Always reply in the same language as the user's last message. Be short and direct."
                     .into(),
             )?,
+            utc_offset: var(&lookup, "UTC_OFFSET", "-03:00".into())?,
             db_path: var(&lookup, "SQLITE_PATH", "/data/harness.db".into())?,
             session_path: var(&lookup, "SESSION_PATH", "/data/whatsapp.db".into())?,
             owner_number: var(&lookup, "ALLOWED_WHATSAPP_NUMBER", String::new())?,

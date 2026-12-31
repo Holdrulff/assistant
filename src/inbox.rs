@@ -1,12 +1,28 @@
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::contacts::Person;
+use crate::memory::add_column;
 
 /// A message waiting for an answer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Incoming {
+    /// Unique among all senders.
     pub id: String,
+    pub person: Person,
     pub chat: String,
     pub text: String,
+}
+
+const COLUMNS: &str = "id, person, name, chat, text";
+
+fn incoming(row: &Row) -> rusqlite::Result<Incoming> {
+    Ok(Incoming {
+        id: row.get(0)?,
+        person: Person::from_columns(row.get(1)?, row.get(2)?),
+        chat: row.get(3)?,
+        text: row.get(4)?,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,7 +54,6 @@ impl Inbox {
     pub fn open(path: &str) -> Result<Self> {
         let db = Connection::open(path)?;
         // WAL lets the receiver write while the worker uses its own connection.
-        // The id alone is unique because only one sender ever gets in.
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS inbox (
@@ -50,18 +65,24 @@ impl Inbox {
                  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         )?;
+        // Before contacts could write, every message was the owner's.
+        add_column(&db, "inbox", "person", "TEXT NOT NULL DEFAULT 'owner'")?;
+        add_column(&db, "inbox", "name", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self { db })
     }
 
     /// Stores a new message. A repeated id changes nothing.
     pub fn add(&self, message: &Incoming) -> Result<()> {
         self.db.execute(
-            "INSERT INTO inbox (id, chat, text, state) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO inbox (id, person, name, chat, text, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO NOTHING",
-            [
-                &message.id,
-                &message.chat,
-                &message.text,
+            params![
+                message.id,
+                message.person.key(),
+                message.person.name(),
+                message.chat,
+                message.text,
                 State::Pending.name(),
             ],
         )?;
@@ -69,15 +90,42 @@ impl Inbox {
     }
 
     pub fn next_pending(&self) -> Result<Option<Incoming>> {
-        let sql = "SELECT id, chat, text FROM inbox WHERE state = ?1 ORDER BY seq LIMIT 1";
-        let found = self.db.query_row(sql, [State::Pending.name()], |row| {
-            Ok(Incoming {
-                id: row.get(0)?,
-                chat: row.get(1)?,
-                text: row.get(2)?,
-            })
-        });
+        let sql = format!("SELECT {COLUMNS} FROM inbox WHERE state = ?1 ORDER BY seq LIMIT 1");
+        let found = self.db.query_row(&sql, [State::Pending.name()], incoming);
         Ok(found.optional()?)
+    }
+
+    /// Everything one person is waiting for, oldest first.
+    pub fn pending_from(&self, person: &Person) -> Result<Vec<Incoming>> {
+        let mut query = self.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM inbox WHERE state = ?1 AND person = ?2 ORDER BY seq"
+        ))?;
+        let rows = query.query_map([State::Pending.name(), person.key()], incoming)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn received_last_hour(&self, person: &Person) -> Result<u32> {
+        let sql = "SELECT COUNT(*) FROM inbox
+                   WHERE person = ?1 AND created_at > DATETIME('now', '-1 hour')";
+        Ok(self.db.query_row(sql, [person.key()], |row| row.get(0))?)
+    }
+
+    /// Where the owner last wrote from.
+    pub fn owner_chat(&self) -> Result<Option<String>> {
+        let sql = "SELECT chat FROM inbox WHERE person = ?1 ORDER BY seq DESC LIMIT 1";
+        let found = self
+            .db
+            .query_row(sql, [Person::Owner.key()], |row| row.get(0));
+        Ok(found.optional()?)
+    }
+
+    /// Erases the text of one person's handled messages. The ids stay, to spot repeats.
+    pub fn forget(&self, person: &Person) -> Result<()> {
+        let sql = "UPDATE inbox SET text = '' WHERE person = ?1 AND state IN (?2, ?3)";
+        let handled = [State::Completed.name(), State::Failed.name()];
+        self.db
+            .execute(sql, [person.key(), handled[0], handled[1]])?;
+        Ok(())
     }
 
     pub fn set_state(&self, id: &str, state: State) -> Result<()> {
@@ -101,6 +149,7 @@ impl Inbox {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::contacts::tests::contact;
 
     /// A database file that goes away at the end of the test.
     pub struct TempDb(pub String);
@@ -121,9 +170,14 @@ pub(crate) mod tests {
     }
 
     pub fn message(id: &str) -> Incoming {
+        message_from(Person::Owner, id)
+    }
+
+    pub fn message_from(person: Person, id: &str) -> Incoming {
         Incoming {
             id: id.into(),
-            chat: "owner".into(),
+            person,
+            chat: "chat".into(),
             text: format!("text {id}"),
         }
     }
@@ -137,6 +191,40 @@ pub(crate) mod tests {
         inbox.add(&message("a")).unwrap();
         assert_eq!(inbox.next_pending().unwrap(), None);
         assert_eq!(inbox.count(), 1);
+    }
+
+    #[test]
+    fn people_are_kept_apart() {
+        let inbox = Inbox::open(":memory:").unwrap();
+        let ana = contact("1", "Ana");
+        inbox.add(&message("a")).unwrap();
+        inbox.add(&message_from(ana.clone(), "b")).unwrap();
+        inbox.add(&message("c")).unwrap();
+        let owner = inbox.pending_from(&Person::Owner).unwrap();
+        assert_eq!(owner, [message("a"), message("c")]);
+        assert_eq!(inbox.received_last_hour(&ana).unwrap(), 1);
+        inbox.set_state("a", State::Completed).unwrap();
+        inbox.set_state("b", State::Completed).unwrap();
+        inbox.forget(&Person::Owner).unwrap();
+        assert_eq!(inbox.text("a"), "");
+        assert_eq!(inbox.text("b"), "text b");
+        assert_eq!(inbox.text("c"), "text c");
+    }
+
+    #[test]
+    fn messages_from_before_contacts_belong_to_the_owner() {
+        let file = TempDb::new("old-inbox");
+        let old = Connection::open(&file.0).unwrap();
+        old.execute_batch(
+            "CREATE TABLE inbox (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+                 chat TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,
+                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+             INSERT INTO inbox (id, chat, text, state) VALUES ('a', 'chat', 'text a', 'pending');",
+        )
+        .unwrap();
+        drop(old);
+        let inbox = Inbox::open(&file.0).unwrap();
+        assert_eq!(inbox.next_pending().unwrap(), Some(message("a")));
     }
 
     #[test]
@@ -172,6 +260,11 @@ pub(crate) mod tests {
     impl Inbox {
         pub fn state(&self, id: &str) -> String {
             let sql = "SELECT state FROM inbox WHERE id = ?1";
+            self.db.query_row(sql, [id], |row| row.get(0)).unwrap()
+        }
+
+        pub fn text(&self, id: &str) -> String {
+            let sql = "SELECT text FROM inbox WHERE id = ?1";
             self.db.query_row(sql, [id], |row| row.get(0)).unwrap()
         }
 
