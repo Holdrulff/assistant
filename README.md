@@ -26,9 +26,19 @@ If you send several messages in a row, the bot waits for you to stop and answers
 
 The bot answers you and **every contact saved on the bot's phone**. It ignores everyone else, groups and status updates. Saving or deleting a contact on that phone is how you let someone in or out.
 
-- Each person has a separate conversation. A contact never sees yours, and the bot tells the model not to speak for you.
-- What contacts write also goes to DeepSeek. Let them know they are talking to an AI.
+- Each person has a separate conversation and memory. A contact never sees yours, and the bot tells the model not to speak for you.
+- What contacts write also goes to DeepSeek, and the bot keeps facts about them. Let them know they are talking to an AI that remembers.
 - One contact can send 20 messages per hour; the rest is ignored. All contacts together can use half of the daily budget.
+
+### Memory
+
+The bot remembers in three ways, all in its own SQLite database:
+
+- **Conversation:** the latest 12 messages go to the model every time.
+- **Facts:** short notes about the person, such as work, family, appointments and how they like to be answered. The model saves them by itself, without saying so, and sees them in every conversation. When something changes, the new fact takes the place of the old one.
+- **Search:** the model can look through every older message. It matches words, not meaning.
+
+Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to DeepSeek. It keeps dates, but does not warn you when they come.
 
 ### Commands
 
@@ -37,7 +47,9 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | Command | Does |
 |---|---|
 | `/cost` | Shows what was spent today |
-| `/forget` | Erases your conversation with the bot (this cannot be undone) |
+| `/forget` | Erases your conversation with the bot, but not the facts (this cannot be undone) |
+| `/memory` | Lists the facts the bot knows about you |
+| `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
 `/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
@@ -96,6 +108,8 @@ docker build --target test --progress plain .
 | `src/harness.rs` | Joins memory, model, commands and spending cap |
 | `src/llm.rs` | Talks to DeepSeek |
 | `src/memory.rs` | Messages and spending in SQLite |
+| `src/memory/facts.rs` | Facts about each person, and search |
+| `src/tools.rs` | What the model may ask the program to do |
 | `src/config.rs` | Reads the settings from the environment |
 
 Tests are at the end of each file. The memory tests are in `harness.rs`, which uses it for real.
@@ -117,7 +131,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
 - Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
-- No tools yet: the bot does not decide by itself to call Instinct.
+- The model's only tools are the ones for memory: it does not decide by itself to call Instinct.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.
 - The database and the WhatsApp link are stored unencrypted in the Docker volume.

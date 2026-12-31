@@ -1,21 +1,41 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::memory::Message;
 
 pub struct Reply {
+    /// Empty only when there are tool calls.
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub reasoning: Option<String>,
     pub input_tokens: u32,
     pub output_tokens: u32,
 }
 
+/// The model asking the harness to run a tool. Goes back to the API exactly as it came.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// JSON written by the model: it may be wrong.
+    pub arguments: String,
+}
+
 /// Anything that can answer a conversation. Tests use a fake one.
 pub trait Model {
-    async fn complete(&self, messages: &[Message]) -> Result<Reply>;
+    /// With `may_call` off, the model has to answer instead of asking for tools.
+    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply>;
 }
 
 pub struct DeepSeek {
@@ -43,7 +63,7 @@ impl DeepSeek {
 }
 
 impl Model for DeepSeek {
-    async fn complete(&self, messages: &[Message]) -> Result<Reply> {
+    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply> {
         let response = self
             .http
             .post(&self.url)
@@ -51,6 +71,8 @@ impl Model for DeepSeek {
             .json(&json!({
                 "model": self.model,
                 "messages": messages,
+                "tools": tools,
+                "tool_choice": if may_call { "auto" } else { "none" },
                 "max_tokens": self.max_tokens,
                 "thinking": { "type": "enabled" },
                 "reasoning_effort": self.reasoning_effort,
@@ -73,14 +95,20 @@ impl Model for DeepSeek {
             .next()
             .context("DeepSeek sent no answer")?;
         let mut text = choice.message.content.unwrap_or_default();
-        if text.trim().is_empty() {
+        let tool_calls = match choice.message.tool_calls {
+            Some(calls) if may_call => calls,
+            _ => Vec::new(),
+        };
+        if text.trim().is_empty() && tool_calls.is_empty() {
             bail!("DeepSeek sent an empty answer");
         }
-        if choice.finish_reason == "length" {
+        if choice.finish_reason == "length" && tool_calls.is_empty() {
             text.push_str(" […answer cut at the limit]");
         }
         Ok(Reply {
             text,
+            tool_calls,
+            reasoning: choice.message.reasoning_content,
             input_tokens: body.usage.prompt_tokens,
             output_tokens: body.usage.completion_tokens,
         })
@@ -103,6 +131,8 @@ struct Choice {
 #[derive(Deserialize)]
 struct ApiMessage {
     content: Option<String>,
+    reasoning_content: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +190,10 @@ mod tests {
     }
 
     async fn ask(model: &DeepSeek) -> Result<Reply> {
-        model.complete(&[Message::new("user", "hi")]).await
+        let tools = json!(["a tool"]);
+        model
+            .complete(&[Message::new("user", "hi")], &tools, true)
+            .await
     }
 
     #[tokio::test]
@@ -182,11 +215,45 @@ mod tests {
             json!({
                 "model": "test-model",
                 "messages": [{ "role": "user", "content": "hi" }],
+                "tools": ["a tool"],
+                "tool_choice": "auto",
                 "max_tokens": 7,
                 "thinking": { "type": "enabled" },
                 "reasoning_effort": "low",
             })
         );
+    }
+
+    fn tool_answer() -> String {
+        let call = json!({
+            "index": 0, "id": "c1", "type": "function",
+            "function": { "name": "remember", "arguments": "{}" },
+        });
+        json!({
+            "choices": [{
+                "message": { "content": "", "reasoning_content": "hm", "tool_calls": [call] },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": { "prompt_tokens": 11, "completion_tokens": 3 },
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn reads_tool_calls() {
+        let (model, _server) = serve("200 OK", &tool_answer());
+        let reply = ask(&model).await.unwrap();
+        assert_eq!(reply.tool_calls[0].id, "c1");
+        assert_eq!(reply.tool_calls[0].function.name, "remember");
+        assert_eq!(reply.reasoning.as_deref(), Some("hm"));
+    }
+
+    #[tokio::test]
+    async fn last_step_forbids_tool_calls() {
+        let (model, server) = serve("200 OK", &tool_answer());
+        let reply = model.complete(&[], &json!([]), false).await;
+        assert!(reply.is_err());
+        assert!(server.join().unwrap().contains(r#""tool_choice":"none""#));
     }
 
     #[tokio::test]
