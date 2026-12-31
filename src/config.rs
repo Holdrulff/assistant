@@ -11,6 +11,8 @@ pub struct Config {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
+    /// How long the model thinks: low, high or max.
+    pub reasoning_effort: String,
     pub system_prompt: String,
     /// The owner's time zone, like "-03:00".
     pub utc_offset: String,
@@ -47,6 +49,7 @@ impl Config {
                 "https://api.deepseek.com".into(),
             )?,
             model: var(&lookup, "DEEPSEEK_MODEL", "deepseek-flash".into())?,
+            reasoning_effort: var(&lookup, "REASONING_EFFORT", "low".into())?,
             system_prompt: var(
                 &lookup,
                 "SYSTEM_PROMPT",
@@ -71,13 +74,17 @@ impl Config {
             ),
             limits: Limits {
                 history_messages: var(&lookup, "MAX_HISTORY_MESSAGES", 12)?,
-                max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 512)?,
+                // Thinking counts as output too.
+                max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 2048)?,
                 daily_budget_usd: money(&lookup, "DAILY_BUDGET_USD", 0.10)?,
                 // Peak prices, so the budget never undercounts.
                 input_price: money(&lookup, "INPUT_PRICE_USD", 0.30)?,
                 output_price: money(&lookup, "OUTPUT_PRICE_USD", 1.20)?,
             },
         };
+        if !["low", "high", "max"].contains(&config.reasoning_effort.as_str()) {
+            bail!("invalid value in REASONING_EFFORT: use low, high or max");
+        }
         if config.api_key.is_empty() {
             bail!("DEEPSEEK_API_KEY is empty: fill in the .env file");
         }
@@ -117,6 +124,14 @@ mod tests {
         let found = with("+1 (415) 555-0100").unwrap().instinct_number;
         assert_eq!(found.as_deref(), Some("14155550100"));
         assert!(with("555-0100").is_err());
+    }
+
+    #[test]
+    fn thinks_little_by_default_and_rejects_unknown_efforts() {
+        let with = |effort| load(&[("DEEPSEEK_API_KEY", "k"), ("REASONING_EFFORT", effort)]);
+        assert_eq!(with("").unwrap().reasoning_effort, "low");
+        assert_eq!(with("high").unwrap().reasoning_effort, "high");
+        assert!(with("hgih").is_err());
     }
 
     fn load(vars: &[(&str, &str)]) -> Result<Config> {
