@@ -1,3 +1,10 @@
 /target
 .env
 *.db
+
+# Personal Claude Code subagents and their hooks
+/.claude/agents/bulk-reader.md
+/.claude/agents/web-reader.md
+/.claude/hooks/read-budget.mjs
+/.claude/hooks/web-budget.mjs
+/CLAUDE.local.md
