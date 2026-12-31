@@ -33,6 +33,7 @@ async fn main() -> Result<()> {
         model_name: config.model,
         utc_offset: config.utc_offset,
         system_prompt: config.system_prompt,
+        trusted: config.trusted_numbers,
         limits: config.limits,
     };
 

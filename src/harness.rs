@@ -1,13 +1,15 @@
 use anyhow::{Result, bail};
 
 use crate::config::Limits;
-use crate::contacts::Person;
+use crate::contacts::{Person, without_ninth_digit};
 use crate::llm::Model;
 use crate::memory::{Memory, Message};
 
-/// Orders only the owner can give. They never reach the model.
+/// Orders for the program itself. They never reach the model.
 #[derive(Debug, PartialEq)]
 pub enum Command {
+    /// A real command, from someone who may not use it.
+    Denied,
     Cost,
     Forget,
     /// A task for Instinct.
@@ -15,10 +17,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn parse(person: &Person, text: &str) -> Option<Self> {
-        if *person != Person::Owner {
-            return None;
-        }
+    fn parse(text: &str) -> Option<Self> {
         let (word, rest) = match text.trim().split_once(char::is_whitespace) {
             Some((word, rest)) => (word, rest.trim()),
             None => (text.trim(), ""),
@@ -40,19 +39,38 @@ pub struct Harness<M: Model> {
     /// Told to the model, which does not know its own name.
     pub model_name: String,
     pub utc_offset: String,
+    /// Phones of contacts who may use Instinct.
+    pub trusted: Vec<String>,
     pub limits: Limits,
 }
 
 impl<M: Model> Harness<M> {
+    /// Reads a command, if there is one and this person may use it.
+    pub fn command(&self, person: &Person, text: &str) -> Option<Command> {
+        let command = Command::parse(text)?;
+        let allowed = match command {
+            Command::Instinct(_) => *person == Person::Owner || self.trusts(person),
+            _ => *person == Person::Owner,
+        };
+        Some(if allowed { command } else { Command::Denied })
+    }
+
+    /// By number: anyone can write that they are someone's wife.
+    pub fn trusts(&self, person: &Person) -> bool {
+        let phone = without_ninth_digit(person.key());
+        self.trusted.iter().any(|t| without_ninth_digit(t) == phone)
+    }
+
     /// Takes one message and returns the text to send back.
     pub async fn handle(&mut self, person: &Person, question: &str) -> Result<String> {
-        match Command::parse(person, question) {
+        match self.command(person, question) {
             Some(Command::Cost) => return self.spending(),
             Some(Command::Forget) => {
                 let count = self.memory.forget(person)?;
                 return Ok(format!("Forgot our conversation ({count} messages)."));
             }
             Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
+            Some(Command::Denied) => return Ok("Only my owner can use that command.".into()),
             None => {}
         }
 
@@ -106,6 +124,11 @@ impl<M: Model> Harness<M> {
                  If asked, say you are your owner's AI assistant. You know nothing private about your \
                  owner, and you must not promise or decide anything on their behalf."
             );
+            if self.trusts(person) {
+                text += "\n\nThey may send one command, as a message of its own: /instinct <task>. The \
+                         program around you runs it, not you: it sends the task to Instinct, another \
+                         AI assistant, and brings the reply back here. Your owner sees both.";
+            }
         }
         Ok(text)
     }
@@ -151,6 +174,9 @@ pub(crate) mod tests {
     use crate::inbox::tests::TempDb;
     use crate::llm::Reply;
 
+    /// The one contact who may use Instinct.
+    pub const TRUSTED: &str = "5511911110000";
+
     /// Records what it was asked. Costs nothing.
     #[derive(Default)]
     pub struct FakeModel {
@@ -180,6 +206,7 @@ pub(crate) mod tests {
             system_prompt: "system prompt".into(),
             model_name: "fake-model".into(),
             utc_offset: "-03:00".into(),
+            trusted: vec![TRUSTED.into()],
             limits: Limits {
                 history_messages: 4,
                 max_output_tokens: 100,
@@ -313,18 +340,55 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_owner_gives_commands() {
+        let h = harness(":memory:", FakeModel::default(), 1.0);
         let ana = contact("5511911112222", "Ana");
         for text in ["/cost", "/forget", "/instinct pay the bill"] {
-            assert_eq!(Command::parse(&ana, text), None);
-            assert!(Command::parse(&Person::Owner, text).is_some());
+            assert_eq!(h.command(&ana, text), Some(Command::Denied));
+            assert_ne!(h.command(&Person::Owner, text), Some(Command::Denied));
+            assert!(h.command(&Person::Owner, text).is_some());
         }
+        assert_eq!(h.command(&ana, "/unknown"), None);
         for text in ["cost", "/costly", "/forget it", "/unknown", ""] {
-            assert_eq!(Command::parse(&Person::Owner, text), None, "{text}");
+            assert_eq!(h.command(&Person::Owner, text), None, "{text}");
         }
         assert_eq!(
-            Command::parse(&Person::Owner, "/Instinct  book a table\nfor two "),
+            h.command(&Person::Owner, "/Instinct  book a table\nfor two "),
             Some(Command::Instinct("book a table\nfor two".into()))
         );
+    }
+
+    #[test]
+    fn trusted_people_only_get_instinct() {
+        let h = harness(":memory:", FakeModel::default(), 1.0);
+        // The settings have the extra 9, WhatsApp does not.
+        for phone in [TRUSTED, "551111110000"] {
+            let bia = contact(phone, "Bia");
+            let task = Some(Command::Instinct("hi".into()));
+            assert_eq!(h.command(&bia, "/instinct hi"), task);
+            for text in ["/cost", "/forget"] {
+                assert_eq!(h.command(&bia, text), Some(Command::Denied));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_command_says_so_without_the_model() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        let ana = contact("5511911112222", "Ana");
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        let answer = h.handle(&ana, "/forget").await.unwrap();
+        assert!(answer.contains("Only my owner"));
+        assert_eq!(h.model.calls.borrow().len(), 1);
+        assert_eq!(h.memory.recent(&Person::Owner, 10).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn trusted_people_hear_about_instinct_only() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        h.handle(&contact(TRUSTED, "Bia"), "hi").await.unwrap();
+        let calls = h.model.calls.borrow();
+        assert!(calls[0][0].content.contains("/instinct"));
+        assert!(!calls[0][0].content.contains("/cost"));
     }
 
     #[test]

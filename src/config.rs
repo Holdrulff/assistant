@@ -20,6 +20,7 @@ pub struct Config {
     pub session_path: String,
     pub owner_number: String,
     pub instinct_number: Option<String>,
+    pub trusted_numbers: Vec<String>,
     /// Most messages sent per hour and per day.
     pub sends: (NonZeroU32, NonZeroU32),
     pub limits: Limits,
@@ -67,6 +68,12 @@ impl Config {
                         .context("INSTINCT_NUMBER needs the full number, with country code")?,
                 ),
             },
+            trusted_numbers: var(&lookup, "TRUSTED_NUMBERS", String::new())?
+                .split(',')
+                .filter(|text| !text.trim().is_empty())
+                .map(full_number)
+                .collect::<Option<_>>()
+                .context("TRUSTED_NUMBERS needs full numbers, with country code, split by commas")?,
             // Far above one person's chat, far below the volumes reported in bans.
             sends: (
                 var(&lookup, "MAX_SENDS_PER_HOUR", NonZeroU32::new(60).unwrap())?,
@@ -132,6 +139,15 @@ mod tests {
         assert_eq!(with("").unwrap().reasoning_effort, "low");
         assert_eq!(with("high").unwrap().reasoning_effort, "high");
         assert!(with("hgih").is_err());
+    }
+
+    #[test]
+    fn trusted_numbers_are_optional_but_must_be_complete() {
+        let with = |list| load(&[("DEEPSEEK_API_KEY", "k"), ("TRUSTED_NUMBERS", list)]);
+        assert!(with("").unwrap().trusted_numbers.is_empty());
+        let found = with("+55 11 91111-0000, 14155550100,").unwrap();
+        assert_eq!(found.trusted_numbers, ["5511911110000", "14155550100"]);
+        assert!(with("14155550100, 123").is_err());
     }
 
     fn load(vars: &[(&str, &str)]) -> Result<Config> {
