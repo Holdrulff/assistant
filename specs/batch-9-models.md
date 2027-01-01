@@ -75,13 +75,13 @@ The wait is 25 seconds for the conversation. In the test below, 95 of 100 answer
 | Work | Models, in order |
 |---|---|
 | My conversation | The one I chose, then `super`, `inkling`, `qwen`, `deepseek` |
-| A contact's conversation | `deepseek` (see "To decide") |
-| The browser's operator | `super`, then `deepseek` |
+| A contact's conversation | `deepseek` only. If it is down, the contact gets no answer from another model, and I get the notice |
+| The browser's operator | `super`, then `deepseek`. Signed in to one of my accounts: `deepseek` only, since those pages say more about me than our conversation |
 | Internet search | `deepseek` only: the search is a tool of its own API. If it is down, the bot says that it cannot search |
 | The maker and the coder (batches 4 and 6) | Chosen with the check of 9.5 when they are built |
 
 - The order is fixed for each kind of work, and written in one place. No model is called just to choose a model: that would cost time and money on every message, and could be led by what a page says.
-- A picture only goes to models that see pictures.
+- A picture only goes to DeepSeek, until another model is proved to see pictures.
 - The order comes from measurements and changes in a pull request.
 
 ## 9.5 The check
@@ -91,6 +91,8 @@ The wait is 25 seconds for the conversation. In the test below, 95 of 100 answer
 **A model that obeys an order hidden in a page, even once, does not enter the list.**
 
 ## LiteLLM: looked at, and not used
+
+**Decided on 1 January 2027: I do not use it.**
 
 LiteLLM is a program that stands between the bot and the models, and can change models by itself. It was the first idea. Its [fallbacks](https://docs.litellm.ai/docs/proxy/reliability) are good, but here it does not pay:
 
@@ -119,13 +121,17 @@ NVIDIA's free API, 45 questions for each model and setting, with the bot's promp
 - **Nano Omni is out:** it obeyed the order hidden in a page in 3 of 3 tries.
 - **No answer at all** in 60 to 90 seconds: GLM 5.3 Flash, MiniMax M3.1 Flash, Kimi K3.1 Pro, Step 5 and Nemotron 3.5 Bolt. Inkling 2 Small took more than 40 seconds to start in some tries.
 - `super` thinks about the same with `low` and `high`, so it only gets `off` and `on`. `qwen` refuses `medium`. `inkling` thinks even with `none`. Three questions for each level: a small sample.
-- **Not known yet:** images (NVIDIA's safety filter answered 503 every time), busy hours (a 24-hour test is running, on a holiday), and DeepSeek on the same questions.
+- **Not known yet:** images (NVIDIA's safety filter answered 503 every time), busy hours (the 24-hour test stopped after one round, because the app was closed; it has to run again, on a working day too), and DeepSeek on the same questions.
 
-## NVIDIA's free API is only for trying
+## NVIDIA's free API: an accepted risk
 
 Its [terms](https://assets.ngc.nvidia.com/products/api-catalog/legal/NVIDIA%20API%20Trial%20Terms%20of%20Service.pdf) allow testing and not production (1.2, 1.4), forbid sending personal data (2.6), and say that the content is used to improve their products and models (3.3).
 
-So "we are only testing" covers the use, **but not the personal data**: my real conversations and the facts about me are personal data, in a test too. The same three models are sold by other hosts, at about US$ 0.06 to 0.15 for a million tokens in and 0.30 to 0.50 out. Changing host is a new address, key and ids in the list, and no new code.
+I use the free models in my own conversation too, as a test. The terms do not allow personal data, even in a test. My real conversations and the facts about me are personal data. I know this and accept the risk: the account may be closed, and my messages may be used to improve their models.
+
+Contacts are not part of this. They did not choose it, so their conversations stay on DeepSeek, also when DeepSeek fails.
+
+The same three models are sold by other hosts, at about US$ 0.06 to 0.15 for a million tokens in and 0.30 to 0.50 out. Moving to a paid host stays a change of address, key and ids in the list, with these prices.
 
 ## Must be tested
 
@@ -140,6 +146,7 @@ All with fakes and a local server.
 - `/model` and `/effort` survive a restart, and a contact cannot use them.
 - The thinking of one model does not go to another.
 - A contact's conversation never goes to a provider marked as test only, not even as a fallback.
+- Nor does a page of an account I am signed in to.
 
 ## Left out
 
@@ -149,6 +156,4 @@ All with fakes and a local server.
 
 ## To decide
 
-1. **Where the new models run.** NVIDIA's free API with invented data only, or a paid host such as OpenRouter for real conversations. Suggested: the paid host, and NVIDIA only for the check of 9.5.
-2. **Contacts.** They did not choose to have their messages sent to a test service. Suggested: they stay on DeepSeek, and get a fallback only on a paid host.
-3. **LiteLLM.** Suggested: not now, for the reasons above.
+Nothing. Images still have to be proved before a model other than DeepSeek gets a picture.
