@@ -2,10 +2,10 @@
 //! we pay to read. A separate model call reads them: like the one that reads the internet, it
 //! knows nothing about the person and has no tools to offer to an order hidden in a file.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::time::Duration;
 
-use flate2::read::ZlibDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -200,28 +200,37 @@ impl File {
 
 /// The pages and tokens of a document, at most and before paying for any.
 fn measure(ending: &str, bytes: &[u8]) -> Result<(u32, u32), &'static str> {
-    let inside = |parts: &[&str]| -> Result<Vec<u64>, &'static str> {
-        let all = zip_entries(bytes).ok_or(BROKEN)?;
-        let wanted = |name: &String| {
-            let part = parts.iter().any(|part| name.starts_with(part));
-            part && !name.contains("/_rels/")
-        };
-        let sizes = all.into_iter().filter(|(name, _)| wanted(name));
-        Ok(sizes.map(|(_, size)| size).collect())
+    let entries = |parts: &[&str]| -> Result<Vec<Entry>, &'static str> {
+        let mut all = zip_entries(bytes).ok_or(BROKEN)?;
+        all.retain(|Entry { name, .. }| {
+            parts.iter().any(|part| name.starts_with(part)) && !name.contains("/_rels/")
+        });
+        Ok(all)
+    };
+    let text_in = |parts: &[&str]| -> Result<u64, &'static str> {
+        let mut text = 0;
+        for entry in entries(parts)? {
+            text += entry.real_size(bytes).ok_or(BROKEN)?;
+            // Before unpacking the rest.
+            if text > MAX_TEXT {
+                return Err(TOO_MUCH);
+            }
+        }
+        Ok(text)
     };
     let (pages, text) = match ending {
-        "pdf" => (pdf_pages(bytes), None),
-        "pptx" => (inside(&["ppt/slides/slide"])?.len(), None),
+        "pdf" => (pdf_pages(bytes).ok_or(BROKEN)?, None),
+        "pptx" => (entries(&["ppt/slides/slide"])?.len(), None),
         "docx" => {
-            let text = inside(&["word/document.xml"])?.iter().sum::<u64>();
+            let text = text_in(&["word/document.xml"])?;
             (text.div_ceil(PAGE_BYTES) as usize, Some(text))
         }
         "xlsx" => {
             let parts = ["xl/worksheets/", "xl/sharedStrings.xml"];
-            (0, Some(inside(&parts)?.iter().sum()))
+            (0, Some(text_in(&parts)?))
         }
         // The folders in a book have any name, so its pictures count too.
-        "epub" => (0, Some(inside(&[""])?.iter().sum())),
+        "epub" => (0, Some(text_in(&[""])?)),
         // Old files do not say: their size is the most that they can have.
         "doc" | "ppt" => {
             let size = bytes.len() as u64;
@@ -243,8 +252,8 @@ fn measure(ending: &str, bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 }
 
 /// Counts the pages without understanding the rest, so a broken PDF has nothing to break.
-/// None are found in one that is locked.
-fn pdf_pages(bytes: &[u8]) -> usize {
+/// None are found in one that is locked. Nothing comes back when some may be hidden.
+fn pdf_pages(bytes: &[u8]) -> Option<usize> {
     let mut pages = pages_in(bytes);
     // Newer files keep them in compressed groups.
     let mut rest = bytes;
@@ -259,16 +268,19 @@ fn pdf_pages(bytes: &[u8]) -> usize {
         let mut inside = Vec::new();
         // What came out before an error still counts.
         let _ = ZlibDecoder::new(data).take(left).read_to_end(&mut inside);
+        if inside.is_empty() {
+            return None;
+        }
         left -= inside.len() as u64;
         if left == 0 {
-            return usize::MAX;
+            return Some(usize::MAX);
         }
         pages += pages_in(&inside);
         if pages > MAX_PAGES as usize {
             break;
         }
     }
-    pages
+    Some(pages)
 }
 
 /// How many times it says "/Type /Page", and not "/Type /Pages".
@@ -288,13 +300,38 @@ fn position(text: &[u8], wanted: &[u8]) -> Option<usize> {
     text.windows(wanted.len()).position(|part| part == wanted)
 }
 
-/// The name and the real size of everything in a zip file, from the list at its end. Nothing
-/// is unpacked.
-fn zip_entries(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
-    let number = |from: &[u8], at: usize, size: usize| {
-        let digits = from.get(at..at + size)?.iter().rev();
-        Some(digits.fold(0, |sum, digit| sum * 256 + usize::from(*digit)))
-    };
+fn number(from: &[u8], at: usize, size: usize) -> Option<usize> {
+    let digits = from.get(at..at + size)?.iter().rev();
+    Some(digits.fold(0, |sum, digit| sum * 256 + usize::from(*digit)))
+}
+
+/// Something inside a zip file.
+struct Entry {
+    name: String,
+    method: usize,
+    packed: usize,
+    start: usize,
+}
+
+impl Entry {
+    /// Unpacks it, because the size that it says may be a lie. Stops soon after the limit.
+    fn real_size(&self, bytes: &[u8]) -> Option<u64> {
+        let file = bytes.get(self.start..)?;
+        let data = file.get(30 + number(file, 26, 2)? + number(file, 28, 2)?..)?;
+        match self.method {
+            // As it is. The size is written in two places, and the reader may believe either.
+            0 => Some(self.packed.max(number(file, 18, 4)?) as u64),
+            8 => {
+                let mut unpacked = DeflateDecoder::new(data).take(MAX_TEXT + 1);
+                io::copy(&mut unpacked, &mut io::sink()).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Everything in a zip file, from the list at its end. Nothing is unpacked.
+fn zip_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
     let end = bytes.windows(4).rposition(|part| part == b"PK\x05\x06")?;
     let end = &bytes[end..];
     let mut list = bytes.get(number(end, 16, 4)?..)?;
@@ -305,8 +342,12 @@ fn zip_entries(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
         }
         let name = number(list, 28, 2)?;
         let others = number(list, 30, 2)? + number(list, 32, 2)?;
-        let text = String::from_utf8_lossy(list.get(46..46 + name)?);
-        entries.push((text.into_owned(), number(list, 24, 4)? as u64));
+        entries.push(Entry {
+            name: String::from_utf8_lossy(list.get(46..46 + name)?).into_owned(),
+            method: number(list, 10, 2)?,
+            packed: number(list, 20, 4)?,
+            start: number(list, 42, 4)?,
+        });
         list = list.get(46 + name + others..)?;
     }
     Some(entries)
@@ -351,7 +392,7 @@ pub(crate) mod tests {
     use std::io::Write;
 
     use flate2::Compression;
-    use flate2::write::ZlibEncoder;
+    use flate2::write::{DeflateEncoder, ZlibEncoder};
 
     use super::*;
 
@@ -373,19 +414,49 @@ pub(crate) mod tests {
         File::new(&reference(Kind::Document, ending), bytes.to_vec())
     }
 
-    /// A zip file with the list of what it has and its sizes, which is all that we read of one.
     fn zip(entries: &[(&str, u32)]) -> Vec<u8> {
-        let mut list = Vec::new();
-        for (name, size) in entries {
+        let honest: Vec<_> = entries
+            .iter()
+            .map(|(name, size)| (*name, *size, *size))
+            .collect();
+        zip_saying(&honest, true)
+    }
+
+    /// A zip file with spaces in it. Each entry has a name, its size, and the size it says.
+    fn zip_saying(entries: &[(&str, u32, u32)], compressed: bool) -> Vec<u8> {
+        let (mut file, mut list) = (Vec::new(), Vec::new());
+        let method = if compressed { 8u16 } else { 0 };
+        for (name, size, said) in entries {
+            let mut data = vec![b' '; *size as usize];
+            if compressed {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&data).unwrap();
+                data = encoder.finish().unwrap();
+            }
+            let start = file.len() as u32;
+            let packed = if compressed { data.len() as u32 } else { *said };
+            let name_size = (name.len() as u16).to_le_bytes();
             let mut entry = b"PK\x01\x02".to_vec();
-            entry.resize(24, 0);
-            entry.extend(size.to_le_bytes());
-            entry.extend((name.len() as u16).to_le_bytes());
-            entry.resize(46, 0);
+            entry.resize(10, 0);
+            entry.extend(method.to_le_bytes());
+            entry.resize(20, 0);
+            entry.extend(packed.to_le_bytes());
+            entry.extend(said.to_le_bytes());
+            entry.extend(name_size);
+            entry.resize(42, 0);
+            entry.extend(start.to_le_bytes());
             entry.extend(name.as_bytes());
             list.extend(entry);
+
+            file.extend(b"PK\x03\x04");
+            file.resize(file.len() + 14, 0);
+            file.extend((data.len() as u32).to_le_bytes());
+            file.extend(size.to_le_bytes());
+            file.extend(name_size);
+            file.extend([0, 0]);
+            file.extend(name.as_bytes());
+            file.extend(data);
         }
-        let mut file = b"PK\x03\x04 the files themselves".to_vec();
         let start = file.len() as u32;
         file.extend(&list);
         let mut end = b"PK\x05\x06".to_vec();
@@ -506,6 +577,39 @@ pub(crate) mod tests {
         let end = lies.len();
         lies[end - 6..end - 2].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(open("docx", &lies).err(), Some(BROKEN));
+    }
+
+    #[test]
+    fn an_office_file_that_lies_about_its_size_is_measured_right() {
+        for compressed in [true, false] {
+            let lie = |size| zip_saying(&[("word/document.xml", size, 10)], compressed);
+            let word = open("docx", &lie(60_000)).unwrap();
+            assert_eq!((word.pages, word.tokens), (3, 20_000));
+            assert_eq!(open("docx", &lie(2_000_000)).err(), Some(TOO_MUCH));
+        }
+        // Packed in a way that we cannot measure.
+        let mut other = zip(&[("word/document.xml", 60_000)]);
+        let list = position(&other, b"PK\x01\x02").unwrap();
+        other[list + 10] = 12;
+        assert_eq!(open("docx", &other).err(), Some(BROKEN));
+    }
+
+    #[test]
+    fn many_entries_that_grow_are_refused_soon() {
+        let entries = vec![("xl/worksheets/a", 900_000, 1); 300];
+        let start = std::time::Instant::now();
+        assert_eq!(
+            open("xlsx", &zip_saying(&entries, true)).err(),
+            Some(TOO_MUCH)
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_pdf_with_pages_that_we_cannot_count_is_refused() {
+        let group = b"<</Type/ObjStm/Filter/LZWDecode>> stream\n\x80\x0b\x60\x50 endstream";
+        let pdf = [b"%PDF-1.7 <</Type/Page>> ", &group[..]].concat();
+        assert_eq!(open("pdf", &pdf).err(), Some(BROKEN));
     }
 
     #[test]

@@ -138,6 +138,8 @@ async fn run(program: &str, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::Kind;
+    use crate::files::tests::reference;
 
     async fn made(title: &str, format: &str, text: &str) -> Result<Document> {
         make(&json!({ "title": title, "format": format, "text": text }).to_string()).await
@@ -180,6 +182,10 @@ mod tests {
         for (format, start) in [("docx", "PK"), ("pptx", "PK"), ("pdf", "%PDF")] {
             let made = made("Contrato", format, text).await.unwrap();
             assert!(made.bytes.starts_with(start.as_bytes()), "{format}");
+            // Real files also prove that we measure them right.
+            let reference = reference(Kind::Document, format);
+            let opened = files::File::new(&reference, made.bytes).unwrap();
+            assert_eq!(opened.pages, 1, "{format}");
         }
     }
 
