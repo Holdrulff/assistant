@@ -130,6 +130,12 @@ check "works after it" shows http://site/page "written by javascript"
 inside pkill -x smokescreen 2>/dev/null || as proxy pkill -x smokescreen
 check "without the proxy the browser is offline, not free" not shows http://site/page "written by"
 
+# The same container, as after the computer restarts.
+docker restart -t 1 "$name" >/dev/null
+sleep 3
+check "the browser works after a restart" shows http://site/page "written by javascript"
+check "and still cannot go online without the proxy" not as browser socat -T 2 - "TCP:$site:80,connect-timeout=3"
+
 docker stop "$name-stop" >/dev/null
 check "the bot closes by itself when it is told to stop" grep -q "^Shutting down" <<<"$(docker logs "$name-stop" 2>&1)"
 check "and without an error" test "$(docker inspect -f '{{.State.ExitCode}}' "$name-stop")" = 0

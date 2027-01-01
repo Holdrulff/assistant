@@ -20,6 +20,8 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 0.5
 done
 
+# After a restart the old one is still there, and root may not touch files of another user here.
+[ ! -d /run/browser ] || as-user browser env -i PATH="$PATH" find /run/browser -mindepth 1 -delete
 rm -rf /run/browser
 mkdir -m 0750 /run/browser
 chown browser:bot /run/browser
