@@ -53,10 +53,11 @@ docker run -d --name "$name-site" --network "$name" --network-alias site \
 site=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name-site")
 
 # The test site has a private address, so this proxy lets port 80 of it through, and only that.
+# No swap: filling it took about as long as the page stays open, so the memory did not always run out.
 docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" \
   --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
-  --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
+  --memory 1g --memory-swap 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
   --entrypoint sh "$image" -c "printf '#!/bin/sh\nexec /usr/local/bin/smokescreen \"\$@\" --allow-address $site:80\n' > /usr/local/sbin/smokescreen
     chmod 755 /usr/local/sbin/smokescreen; exec start terminal" >/dev/null
 sleep 3

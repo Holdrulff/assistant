@@ -2,9 +2,15 @@ use std::fmt;
 use std::time::Duration;
 
 use anyhow::Result;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD as BASE64;
+use reqwest::RequestBuilder;
+use reqwest::multipart::{Form, Part};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::files::{self, File, Kind};
 use crate::memory::Message;
 use crate::models::{Host, Spec};
 
@@ -77,8 +83,25 @@ pub struct Request<'a> {
     pub may_call: bool,
 }
 
+/// What was said in an audio.
+pub struct Heard {
+    pub text: String,
+    pub seconds: f64,
+}
+
 /// Anything that can answer a conversation. Tests use a fake one.
 pub trait Model {
+    /// Turns speech into text.
+    async fn hear(&self, model: &Spec, audio: &[u8]) -> Result<Heard, Failure>;
+
+    /// Answers the last message, which is about these files.
+    async fn read(
+        &self,
+        model: &Spec,
+        messages: &[Message],
+        files: &[File],
+    ) -> Result<Reply, Failure>;
+
     /// Answers using only the internet.
     async fn search(&self, model: &Spec, messages: &[Message]) -> Result<Found, Failure>;
 
@@ -98,6 +121,35 @@ const NOT_MY_THINKING: &str = "I need this tool.";
 
 /// Searching takes longer than answering.
 const SEARCH_WAIT: Duration = Duration::from_secs(60);
+
+const HEAR_WAIT: Duration = Duration::from_secs(60);
+
+/// Also for sending a file: turning its pages into text happens then.
+const READ_WAIT: Duration = Duration::from_secs(90);
+
+fn address(model: &Spec, path: &str) -> String {
+    format!("{}/{path}", model.url.trim_end_matches('/'))
+}
+
+/// Sends one request and reads the answer.
+async fn send<T: DeserializeOwned>(
+    model: &Spec,
+    request: RequestBuilder,
+    wait: Duration,
+) -> Result<T, Failure> {
+    let explain = |error: reqwest::Error| match error {
+        error if error.is_timeout() => Failure::Timeout(wait.as_secs()),
+        error if error.is_decode() => Failure::BadAnswer,
+        _ => Failure::NoConnection,
+    };
+    let request = request.bearer_auth(&model.key).timeout(wait);
+    let response = request.send().await.map_err(explain)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Failure::Status(status.as_u16()));
+    }
+    response.json().await.map_err(explain)
+}
 
 /// Talks to the hosts of the models, which all use the same format.
 #[derive(Clone)]
@@ -120,30 +172,76 @@ impl Api {
         body: &Value,
         wait: Duration,
     ) -> Result<(Choice, Usage), Failure> {
-        let explain = |error: reqwest::Error| match error {
-            error if error.is_timeout() => Failure::Timeout(wait.as_secs()),
-            error if error.is_decode() => Failure::BadAnswer,
-            _ => Failure::NoConnection,
-        };
-        let response = self
+        let request = self
             .http
-            .post(format!(
-                "{}/chat/completions",
-                model.url.trim_end_matches('/')
-            ))
-            .bearer_auth(&model.key)
-            .timeout(wait)
-            .json(body)
-            .send()
-            .await
-            .map_err(explain)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Failure::Status(status.as_u16()));
-        }
-        let body: ApiResponse = response.json().await.map_err(explain)?;
+            .post(address(model, "chat/completions"))
+            .json(body);
+        let body: ApiResponse = send(model, request, wait).await?;
         let choice = body.choices.into_iter().next();
         Ok((choice.ok_or(Failure::BadAnswer)?, body.usage))
+    }
+
+    /// Leaves a file with the host for an hour, the least that it accepts. Returns its name there.
+    async fn upload(&self, model: &Spec, file: &File) -> Result<String, Failure> {
+        let purpose = match file.has_pages() {
+            true => "text_recognition",
+            false => "user_data",
+        };
+        let name = format!("file.{}", file.ending);
+        let part = Part::bytes(file.bytes.clone()).file_name(name);
+        let part = part.mime_str(files::mime(&file.ending));
+        let form = Form::new()
+            .text("purpose", purpose)
+            .text("expires_after[anchor]", "created_at")
+            .text("expires_after[seconds]", "3600")
+            .part("file", part.map_err(|_| Failure::BadAnswer)?);
+        let request = self.http.post(address(model, "files")).multipart(form);
+        let kept: Kept = send(model, request, READ_WAIT).await?;
+        Ok(kept.id)
+    }
+
+    async fn read_uploaded(
+        &self,
+        model: &Spec,
+        messages: &[Message],
+        files: &[File],
+        uploaded: &mut Vec<String>,
+    ) -> Result<Reply, Failure> {
+        let question = messages.last().map(|message| message.content.as_str());
+        let mut parts = vec![json!({ "type": "text", "text": question })];
+        for file in files {
+            parts.push(if file.kind == Kind::Photo {
+                let (mime, data) = (files::mime(&file.ending), BASE64.encode(&file.bytes));
+                let url = format!("data:{mime};base64,{data}");
+                json!({ "type": "image_url", "image_url": { "url": url } })
+            } else {
+                let id = self.upload(model, file).await?;
+                uploaded.push(id.clone());
+                json!({ "type": "file", "file_id": id })
+            });
+        }
+        let mut messages = json!(messages);
+        if let Some(last) = messages.as_array_mut().and_then(|all| all.last_mut()) {
+            last["content"] = json!(parts);
+        }
+        let body = json!({
+            "model": model.id,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "thinking": { "type": "disabled" },
+        });
+        let (choice, usage) = self.ask(model, &body, READ_WAIT).await?;
+        let text = choice.message.content.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Err(Failure::BadAnswer);
+        }
+        Ok(Reply {
+            text,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+        })
     }
 
     fn body(&self, model: &Spec, effort: &str, request: &Request<'_>) -> Value {
@@ -185,6 +283,37 @@ impl Api {
 }
 
 impl Model for Api {
+    async fn hear(&self, model: &Spec, audio: &[u8]) -> Result<Heard, Failure> {
+        let part = Part::bytes(audio.to_vec()).file_name("voice.ogg");
+        let form = Form::new().part("file", part);
+        let request = self.http.post(address(model, "v1/tools/asr"));
+        let heard: ApiHeard = send(model, request.multipart(form), HEAR_WAIT).await?;
+        Ok(Heard {
+            text: heard.text,
+            seconds: heard.duration_ms / 1_000.0,
+        })
+    }
+
+    async fn read(
+        &self,
+        model: &Spec,
+        messages: &[Message],
+        files: &[File],
+    ) -> Result<Reply, Failure> {
+        let mut uploaded = Vec::new();
+        let reply = self
+            .read_uploaded(model, messages, files, &mut uploaded)
+            .await;
+        // Also when something failed.
+        for id in uploaded {
+            let request = self.http.delete(address(model, &format!("files/{id}")));
+            if let Err(error) = send::<Value>(model, request, HEAR_WAIT).await {
+                eprintln!("a file was not erased from the host, and expires in an hour: {error}");
+            }
+        }
+        reply
+    }
+
     async fn complete(
         &self,
         model: &Spec,
@@ -248,6 +377,18 @@ impl Model for Api {
 }
 
 // Only the response fields we use. serde skips the rest.
+#[derive(Deserialize)]
+struct ApiHeard {
+    text: String,
+    duration_ms: f64,
+}
+
+/// A file that the host keeps.
+#[derive(Deserialize)]
+struct Kept {
+    id: String,
+}
+
 #[derive(Deserialize)]
 struct ApiResponse {
     choices: Vec<Choice>,
@@ -379,6 +520,144 @@ mod tests {
             ..fakes().remove(0)
         };
         (model, spec, server)
+    }
+
+    /// Answers one request with each of these, and hands back what it received.
+    fn serve_all(answers: Vec<(&str, String)>) -> (Api, Spec, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let answers: Vec<_> = answers
+            .into_iter()
+            .map(|(status, body)| {
+                let size = body.len();
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}"
+                )
+            })
+            .collect();
+        let server = thread::spawn(move || {
+            let receive = |answer: String| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).unwrap();
+                    request += &String::from_utf8_lossy(&chunk[..read]);
+                    let (head, body) = request.split_once("\r\n\r\n").unwrap_or_default();
+                    let size = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        let size = name.eq_ignore_ascii_case("content-length");
+                        size.then(|| value.parse::<usize>().unwrap())
+                    });
+                    if !head.is_empty() && body.len() >= size.unwrap_or(0) {
+                        break;
+                    }
+                    assert!(read > 0, "request ended early");
+                }
+                socket.write_all(answer.as_bytes()).unwrap();
+                request
+            };
+            answers.into_iter().map(receive).collect()
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let spec = Spec {
+            id: "test-model".into(),
+            key: "secret-key".into(),
+            url,
+            ..fakes().remove(0)
+        };
+        (
+            Api {
+                http,
+                max_tokens: 7,
+            },
+            spec,
+            server,
+        )
+    }
+
+    fn file(kind: Kind, ending: &str) -> File {
+        let bytes = match ending {
+            "pdf" => b"%PDF <</Type/Page>>".to_vec(),
+            _ => b"abc".to_vec(),
+        };
+        File::new(&files::tests::reference(kind, ending), bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_voice_message_is_sent_as_it_came() {
+        let body = r#"{"request_id":"x","text":"call Ana","duration_ms":3200}"#;
+        let (model, spec, server) = serve_all(vec![("200 OK", body.into())]);
+        let heard = model.hear(&spec, b"the sound").await.unwrap();
+        assert_eq!((heard.text.as_str(), heard.seconds), ("call Ana", 3.2));
+        let request = &server.join().unwrap()[0];
+        assert!(request.starts_with("POST /v1/tools/asr "), "{request}");
+        assert!(request.contains("the sound") && request.contains("name=\"file\""));
+        assert!(request.contains("Bearer secret-key"));
+    }
+
+    #[tokio::test]
+    async fn a_photo_goes_inside_the_question_and_stays_nowhere() {
+        let (model, spec, server) = serve_all(vec![("200 OK", answer("20,50", "stop"))]);
+        let question = [
+            Message::new("system", "rules"),
+            Message::new("user", "total?"),
+        ];
+        let photo = [file(Kind::Photo, "png")];
+        let reply = model.read(&spec, &question, &photo).await.unwrap();
+        assert_eq!((reply.text.as_str(), reply.input_tokens), ("20,50", 11));
+        let request = &server.join().unwrap()[0];
+        let sent: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(sent["messages"][0]["content"], "rules");
+        let parts = &sent["messages"][1]["content"];
+        assert_eq!(parts[0], json!({ "type": "text", "text": "total?" }));
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,YWJj");
+        assert!(sent["tools"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_document_is_erased_after_it_was_read_or_not() {
+        let kept = |id: &str| ("200 OK", json!({ "id": id }).to_string());
+        let erased = || ("200 OK", json!({ "deleted": true }).to_string());
+        for (status, works) in [("200 OK", true), ("500 Oops", false)] {
+            let (model, spec, server) = serve_all(vec![
+                kept("file-1"),
+                kept("file-2"),
+                (status, answer("1850", "stop")),
+                erased(),
+                erased(),
+            ]);
+            let papers = [file(Kind::Document, "pdf"), file(Kind::Document, "csv")];
+            let question = [Message::new("user", "how much?")];
+            let reply = model.read(&spec, &question, &papers).await;
+            assert_eq!(reply.is_ok(), works);
+            let requests = server.join().unwrap();
+            let upload = &requests[0];
+            assert!(upload.starts_with("POST /files "));
+            // The API wants the purpose before the file.
+            let purpose = upload.find("text_recognition").unwrap();
+            assert!(purpose < upload.find("%PDF").unwrap());
+            assert!(upload.contains("expires_after[seconds]") && upload.contains("3600"));
+            assert!(requests[1].contains("user_data"));
+            assert!(requests[2].contains(r#"{"file_id":"file-1","type":"file"}"#));
+            assert!(requests[3].starts_with("DELETE /files/file-1 "));
+            assert!(requests[4].starts_with("DELETE /files/file-2 "));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_is_erased_when_the_next_one_does_not_arrive() {
+        let (model, spec, server) = serve_all(vec![
+            ("200 OK", json!({ "id": "file-1" }).to_string()),
+            ("400 Bad", String::new()),
+            ("200 OK", json!({ "deleted": true }).to_string()),
+        ]);
+        let papers = [file(Kind::Document, "pdf"), file(Kind::Document, "csv")];
+        let reply = model
+            .read(&spec, &[Message::new("user", "?")], &papers)
+            .await;
+        assert_eq!(reply.err(), Some(Failure::Status(400)));
+        assert!(server.join().unwrap()[2].starts_with("DELETE /files/file-1 "));
     }
 
     fn answer(content: &str, finish_reason: &str) -> String {

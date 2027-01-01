@@ -20,6 +20,14 @@ jobs:
       - run: cargo test --locked
       - run: bash .github/review_test.sh
 
+  # Also the tests that need the programs of the image.
+  documents:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --target test .
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 15

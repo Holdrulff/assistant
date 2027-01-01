@@ -3,6 +3,8 @@ mod browser;
 mod config;
 mod contacts;
 mod desk;
+mod documents;
+mod files;
 mod harness;
 mod inbox;
 mod instinct;
@@ -20,6 +22,7 @@ mod whatsapp;
 mod worker;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -75,6 +78,8 @@ async fn main() -> Result<()> {
         owner_name: config.owner_name,
         summary_time: config.summary_time,
         limits: config.limits,
+        files: HashMap::new(),
+        documents: Vec::new(),
     };
 
     let talk = async {

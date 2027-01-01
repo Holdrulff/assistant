@@ -42,6 +42,9 @@ pub async fn run(
                     // One bad call must not end the chat.
                     Err(error) => eprintln!("\nerror> {error:#}"),
                 }
+                for document in harness.documents.drain(..) {
+                    println!("\n({}, {} bytes)", document.name, document.bytes.len());
+                }
                 // Messages are not sent from here, so they cannot be confirmed. Buttons can.
                 harness.tasks.drop_proposal()?;
                 // Reading the keyboard stops everything else, so here the browser works alone.

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml)
 
-A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek or a model I choose, with memory. It reads the internet, sends reminders and, after my "yes", writes to my contacts. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md) and [specs](specs).
+A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek or a model I choose, with memory. It hears voice messages, reads photos and documents, writes documents, reads the internet, sends reminders and, after my "yes", writes to my contacts. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md) and [specs](specs).
 
 > It uses an unofficial client. This may break WhatsApp's terms and the number may be suspended. Link a secondary number, never your main one.
 
@@ -39,6 +39,23 @@ The bot remembers in three ways, all in its own SQLite database:
 - **Search:** the model can look through every older message. It matches words, not meaning.
 
 Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to the model. To be warned about a date, ask for a reminder.
+
+### Voice, photos and documents
+
+You and your contacts can send them, and ask for a document back.
+
+| Send | What happens | Limit |
+|---|---|---|
+| Voice message | It is turned into text and answered like one | 2 minutes |
+| Photo | The bot reads it and answers about it | 10 MiB, 4 files at a time |
+| PDF, Word, PowerPoint, Excel, CSV, text, e-book | The same | 20 MiB, about 30 pages |
+
+- Ask again about the same files for 10 minutes, as in "and the total?".
+- **A spoken "yes" confirms nothing**, and a spoken command does nothing: type them.
+- "Send me this as Word": it makes Word, PDF, PowerPoint, CSV, text and Markdown, up to about 3 pages. The file goes only to the chat that asked.
+- To save something from a photo in its memory, write it yourself: what a file says never changes the memory.
+- **All files go to DeepSeek**, also when your conversation uses another model. What the bot answers about them becomes part of the conversation, and then may reach the other models. Documents are erased there right after reading, and expire in 1 hour if that fails. DeepSeek does not say whether it keeps voice messages and photos.
+- The bot itself keeps files only in the computer's memory, for 10 minutes.
 
 ### Reminders
 
@@ -191,6 +208,12 @@ No key and no cost, with a fake model and server. GitHub runs the same on every 
 docker build --target test --progress plain .
 ```
 
+The tests that make real Word and PDF files need the programs of the image:
+
+```powershell
+docker build --target test .
+```
+
 The walls around the browser have a check of their own, in a throwaway container without internet:
 
 ```powershell
@@ -236,6 +259,8 @@ It does not show how DeepSeek itself behaves.
 | `src/memory/facts.rs` | Facts about each person, and search |
 | `src/tasks.rs` | Reminders and messages for later, and what waits for a "yes" |
 | `src/tools.rs` | What the model may ask the program to do |
+| `src/files.rs` | What people send besides text: what opens, and its limits |
+| `src/documents.rs` | Makes the documents that the bot sends |
 | `src/web.rs` | The internet: which links may be opened, and which sources to show |
 | `src/browser.rs` | Talks to our own browser |
 | `src/browse.rs` | Does a task on a site, and stops before each button |
@@ -248,6 +273,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 - Default cap: US$ 0.25 per day. The day turns at midnight UTC (9 pm in Brasilia).
 - Before each call, the worst possible cost is reserved; afterwards, it is replaced by the real one. If the call fails, the reservation stays, because the host may have charged for it. The NVIDIA models cost nothing, so they also answer after the cap.
+- A minute of voice costs about US$ 0.002, a photo less than US$ 0.001, and a PDF about US$ 0.0005 for each page.
 - The default prices are the peak ones and ignore the cache discount, so real spending tends to be lower. Check the [current prices](https://api-docs.deepseek.com/quick_start/pricing/).
 
 - An internet search is the exception: its size is only known afterwards. US$ 0.01 is reserved, and one search can go over that. Most questions cost about US$ 0.004 in total; a link that does not open cost 0.011.
@@ -262,7 +288,8 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 ## Current limits
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
-- It reads text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
+- It does not open videos, stickers, places or songs. It answers in text, and does not make pictures.
+- It does not pass on files that Instinct sends: you get their text and a notice to open the chat on the bot's phone. Nor does it send someone else a file that you sent to it.
 - Some sites refuse robots, such as Reddit and Mercado Livre. The bot then says it could not read the page.
 - A site that your PC blocks, for example in the `hosts` file, stays blocked for the bot's browser.
 - The image only works on x86-64 computers.
