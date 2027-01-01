@@ -12,6 +12,7 @@ use crate::files::{self, File, Kind as FileKind, Reference};
 use crate::harness::{Command, Decision, Harness, is_login, is_yes};
 use crate::inbox::{Inbox, Incoming, State};
 use crate::llm::Model;
+use crate::maker::Made;
 use crate::pacer::Pacer;
 use crate::tasks::{Kind, Task, unix_now};
 
@@ -59,6 +60,10 @@ pub struct Worker<M: Model, C: Channel> {
     pub pacer: Pacer,
     /// What the browser's operator says.
     pub reports: UnboundedReceiver<Report>,
+    /// What the maker made.
+    pub made: UnboundedReceiver<Made>,
+    /// What is still to be said about the jobs that a restart cut.
+    pub cut: Vec<(Person, String)>,
     /// Failed sends in a row.
     pub failures: u32,
     /// An erased password or code is still in the log of the database.
@@ -76,6 +81,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
             tokio::select! {
                 _ = nap => {}
                 Some(report) = self.reports.recv() => self.tell(report).await?,
+                Some(made) = self.made.recv() => self.tell_made(made).await?,
             }
         }
     }
@@ -88,6 +94,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if cut > 0 {
             eprintln!("{cut} interrupted task(s): the owner will be told");
         }
+        self.cut.extend(self.harness.recover_jobs()?);
         let uncertain = self.inbox.fail_interrupted()?;
         if uncertain > 0 {
             eprintln!("{uncertain} interrupted send(s): result unknown, will not repeat");
@@ -107,11 +114,20 @@ impl<M: Model, C: Channel> Worker<M, C> {
         self.clean_log()?;
         self.harness.drop_old_files();
         self.harness.queue_summary(unix_now()?)?;
+        self.harness.care_for_jobs(unix_now()?)?;
         if self.tell_notices().await? {
             return Ok(true);
         }
         if let Ok(report) = self.reports.try_recv() {
             self.tell(report).await?;
+            return Ok(true);
+        }
+        if let Ok(made) = self.made.try_recv() {
+            self.tell_made(made).await?;
+            return Ok(true);
+        }
+        if let Some((person, text)) = self.cut.pop() {
+            self.say(&person, &text).await?;
             return Ok(true);
         }
         if let Some(task) = self.harness.tasks.due(unix_now()?)? {
@@ -138,7 +154,8 @@ impl<M: Model, C: Channel> Worker<M, C> {
             add_note(&mut sends, &first.chat, unopened.join("\n"));
         }
         self.send_answers(&first, &batch, &sends).await?;
-        self.send_documents(&first.chat).await?;
+        let documents = std::mem::take(&mut self.harness.documents);
+        self.send_documents(&first.chat, documents).await?;
         // Apart from the answers: its fate says nothing about a preview.
         if left_in_log && first.person == Person::Owner {
             self.warn_secret_left(&first.chat).await?;
@@ -214,9 +231,9 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(heard.map(Opened::Heard))
     }
 
-    /// Sends what was made for the last answer, to the chat that asked for it.
-    async fn send_documents(&mut self, chat: &str) -> Result<()> {
-        for document in std::mem::take(&mut self.harness.documents) {
+    /// Sends what was made, to the chat that asked for it.
+    async fn send_documents(&mut self, chat: &str, documents: Vec<Document>) -> Result<()> {
+        for document in documents {
             self.pause().await?;
             self.channel.ready().await;
             self.pacer.record(unix_now()?)?;
@@ -342,6 +359,40 @@ impl<M: Model, C: Channel> Worker<M, C> {
             false => self.harness.report_lost()?,
         }
         self.check_failures()
+    }
+
+    /// Passes on what the maker made, or what it needs to know.
+    async fn tell_made(&mut self, made: Made) -> Result<()> {
+        let Some((job, text, files)) = self.harness.take_made(made)? else {
+            return Ok(());
+        };
+        if let Some(chat) = self.say(&job.person, &text).await? {
+            self.send_documents(&chat, files).await?;
+        }
+        self.harness.jobs.arrived(job.id)
+    }
+
+    /// Writes to someone who is not waiting in the inbox. Returns their chat, if they have one.
+    async fn say(&mut self, person: &Person, text: &str) -> Result<Option<String>> {
+        let chat = match person {
+            Person::Owner => self.inbox.owner_chat()?,
+            // Only while they are saved.
+            Person::Contact { phone, .. } => {
+                let contact = self.harness.contacts.find(phone)?;
+                contact.map(|contact| contact.chat())
+            }
+        };
+        let Some(chat) = chat else {
+            return Ok(None);
+        };
+        self.pause().await?;
+        self.channel.ready().await;
+        if self.deliver(&chat, text).await? {
+            // So that the model knows what they are answering.
+            self.harness.memory.save_sent(person, text)?;
+        }
+        self.check_failures()?;
+        Ok(Some(chat))
     }
 
     fn check_failures(&self) -> Result<()> {
@@ -618,6 +669,7 @@ mod tests {
 
     use anyhow::Context;
     use serde_json::{Value, json};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
     use super::*;
     use crate::contacts::tests::contact;
@@ -625,7 +677,9 @@ mod tests {
     use crate::files::tests::reference;
     use crate::harness::tests::{FakeBrowser, FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from, reader, written};
+    use crate::jobs::{self, Jobs};
     use crate::llm::ToolCall;
+    use crate::maker::{self, End, Order};
     use crate::memory::NewFact;
     use crate::operator::tests::operator;
     use crate::pacer::tests::pacer;
@@ -687,6 +741,8 @@ mod tests {
             channel,
             pacer: pacer(path, 100, 100),
             reports: tokio::sync::mpsc::unbounded_channel().1,
+            made: tokio::sync::mpsc::unbounded_channel().1,
+            cut: Vec::new(),
             failures: 0,
             secret_in_log: false,
         }
@@ -985,6 +1041,382 @@ mod tests {
         w.harness.limits.daily_budget_usd = 1.0;
         drain(&mut w).await;
         assert!(w.harness.model.reads.borrow().is_empty());
+    }
+
+    /// A bot whose maker is the test: what it is told to do, and where to put what it made.
+    fn with_maker(
+        path: &str,
+        tools: &[ToolCall],
+    ) -> (
+        Worker<FakeModel, FakeChannel>,
+        UnboundedReceiver<Order>,
+        UnboundedSender<Made>,
+    ) {
+        let mut w = worker(path, looking(tools), downloading());
+        let (told, orders) = unbounded_channel();
+        let (made, results) = unbounded_channel();
+        w.harness.maker = told;
+        w.made = results;
+        (w, orders, made)
+    }
+
+    fn costs() -> ToolCall {
+        call(
+            jobs::MAKE,
+            json!({ "task": "sum 1 and 2 in a sheet", "title": "Costs" }),
+        )
+    }
+
+    fn started(orders: &mut UnboundedReceiver<Order>) -> maker::Job {
+        match orders.try_recv() {
+            Ok(Order::Start(job)) => job,
+            _ => panic!("nothing was started"),
+        }
+    }
+
+    fn ready(id: i64) -> Made {
+        let file = Document {
+            name: "a.txt".into(),
+            mime: "text/plain",
+            bytes: b"made".to_vec(),
+        };
+        let (note, files) = ("Here it is.".into(), vec![file]);
+        let end = End::Done { note, files };
+        let script = "the script".into();
+        Made { id, end, script }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_runs_beside_the_conversation_and_its_file_arrives() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.inbox.add(&message("a")).unwrap();
+        steps(&mut w).await;
+        assert_eq!(sent(&w), pairs(&[("chat", "answer 2")]));
+        let job = started(&mut orders);
+        assert_eq!(job.task, "sum 1 and 2 in a sheet");
+        assert_eq!(job.budget, 1.0);
+        // The conversation goes on.
+        w.inbox.add(&message("b")).unwrap();
+        steps(&mut w).await;
+        assert_eq!(sent(&w).len(), 1);
+
+        made.send(ready(job.id)).ok().unwrap();
+        steps(&mut w).await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].1.starts_with("Here it is.") && sent[0].1.contains("#1 Costs, kept until"));
+        assert_eq!(sent[1], pairs(&[("chat", "[a.txt: made]")])[0]);
+        // The model knows what they received, and neither the script nor the file.
+        w.inbox.add(&message("c")).unwrap();
+        steps(&mut w).await;
+        let calls = w.harness.model.calls.borrow();
+        let last = serde_json::to_string(calls.last().unwrap()).unwrap();
+        assert!(last.contains("Here it is.") && last.contains("#1 Costs: done"));
+        assert!(!last.contains("the script") && !last.contains("made]"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_contact_has_jobs_of_their_own() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.harness.contacts.save("x", "1", "Ana").unwrap();
+        w.inbox.add(&message("owner")).unwrap();
+        w.inbox.set_state("owner", State::Completed).unwrap();
+        let hers = Incoming {
+            person: contact("1", "Ana"),
+            ..ana("a")
+        };
+        w.inbox.add(&hers).unwrap();
+        steps(&mut w).await;
+        sent(&w);
+        let job = started(&mut orders);
+        assert_eq!(job.budget, 0.5);
+        made.send(ready(job.id)).ok().unwrap();
+        steps(&mut w).await;
+        let sent = sent(&w);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|(chat, _)| chat == "1@s.whatsapp.net"));
+        assert!(w.harness.jobs.of(&Person::Owner).unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_gets_the_files_only_when_it_needs_them() {
+        let with = json!({ "task": "sum it", "title": "Sum", "with_files": true });
+        let (mut w, mut orders, made) = with_maker(":memory:", &[call(jobs::MAKE, with.clone())]);
+        w.inbox
+            .add(&with_file(FileKind::Document, "csv", "sum it", "a"))
+            .unwrap();
+        steps(&mut w).await;
+        let job = started(&mut orders);
+        assert_eq!(job.files, [("file1.csv".to_string(), b"abc".to_vec())]);
+        made.send(ready(job.id)).ok().unwrap();
+        steps(&mut w).await;
+
+        // Going on brings the old files and the script, and a new one takes no old name.
+        let more = json!({ "task": "add this", "job": job.id, "with_files": true });
+        w.harness
+            .model
+            .asks
+            .borrow_mut()
+            .push_back(call(jobs::MAKE, more));
+        w.inbox
+            .add(&with_file(FileKind::Document, "csv", "and this", "b"))
+            .unwrap();
+        steps(&mut w).await;
+        let job = started(&mut orders);
+        let names: Vec<_> = job.files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "file1.csv", "file2.csv"]);
+        assert_eq!(job.script, "the script");
+
+        // Without any file there is nothing to start from.
+        let (mut w, mut orders, _made) = with_maker(":memory:", &[call(jobs::MAKE, with)]);
+        w.inbox.add(&message("c")).unwrap();
+        steps(&mut w).await;
+        assert!(orders.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_and_a_failure_reach_the_person() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.inbox.add(&message("a")).unwrap();
+        steps(&mut w).await;
+        let id = started(&mut orders).id;
+        sent(&w);
+        let (end, script) = (End::Asks("Which year?".into()), String::new());
+        made.send(Made { id, end, script }).ok().unwrap();
+        steps(&mut w).await;
+        assert_eq!(sent(&w), pairs(&[("chat", "Which year?")]));
+        let answer = json!({ "task": "2026", "job": id });
+        w.harness
+            .model
+            .asks
+            .borrow_mut()
+            .push_back(call(jobs::MAKE, answer));
+        w.inbox.add(&message("b")).unwrap();
+        steps(&mut w).await;
+        {
+            let calls = w.harness.model.calls.borrow();
+            let asked = serde_json::to_string(&calls[2]).unwrap();
+            assert!(asked.contains("waits for their answer"));
+            // A file may have written it: it is part of the conversation, and no order of ours.
+            let orders: Vec<_> = calls[2].iter().filter(|m| m.role == "system").collect();
+            assert!(
+                !serde_json::to_string(&orders)
+                    .unwrap()
+                    .contains("Which year")
+            );
+            assert!(asked.contains("Which year?"));
+        }
+        // It gets the whole story: nothing else remembers it.
+        let job = started(&mut orders);
+        assert_eq!(job.id, id);
+        let story = "sum 1 and 2 in a sheet\n\nYou asked: Which year?\nThey answered: 2026";
+        assert_eq!(job.task, story);
+        sent(&w);
+        let (end, script) = (End::Failed("no data".into()), String::new());
+        made.send(Made { id, end, script }).ok().unwrap();
+        steps(&mut w).await;
+        let sent = sent(&w);
+        assert!(sent.len() == 1 && sent[0].1.contains("no data"), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_ends_the_job_and_says_so_once() {
+        let file = TempDb::new("worker-job");
+        let jobs_file = TempDb::new("worker-job-jobs");
+        let open = || {
+            let (mut w, orders, made) = with_maker(&file.0, &[costs()]);
+            w.harness.jobs = Jobs::open(&jobs_file.0).unwrap();
+            (w, orders, made)
+        };
+        let (mut w, _orders, _made) = open();
+        w.inbox.add(&message("a")).unwrap();
+        drain(&mut w).await;
+        drop(w);
+        for times in [1, 0] {
+            let (mut w, mut orders, _made) = open();
+            w.recover().unwrap();
+            drain(&mut w).await;
+            let sent = sent(&w);
+            assert_eq!(sent.len(), times, "{sent:?}");
+            assert!(
+                sent.iter()
+                    .all(|(chat, text)| chat == "chat" && text.contains("restarted"))
+            );
+            assert!(orders.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_hears_before_a_job_is_erased_and_can_keep_it() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.inbox.add(&message("a")).unwrap();
+        steps(&mut w).await;
+        let id = started(&mut orders).id;
+        made.send(ready(id)).ok().unwrap();
+        steps(&mut w).await;
+        sent(&w);
+        let day = 24 * 60 * 60;
+        let now = unix_now().unwrap();
+        w.harness.care_for_jobs(now + day).unwrap();
+        steps(&mut w).await;
+        assert!(sent(&w).is_empty());
+        w.harness.care_for_jobs(now + 2 * day + 60).unwrap();
+        w.harness.care_for_jobs(now + 2 * day + 60).unwrap();
+        let warning = w.harness.tasks.due(now + 3 * day).unwrap().unwrap();
+        assert!(
+            warning.text.contains("#1 (Costs) will be erased"),
+            "{}",
+            warning.text
+        );
+        w.harness.tasks.sent(&warning, now).unwrap();
+        assert!(w.harness.tasks.due(now + 3 * day).unwrap().is_none());
+
+        let keep = json!({ "job": id, "days": 10 });
+        w.harness
+            .model
+            .asks
+            .borrow_mut()
+            .push_back(call(jobs::KEEP, keep));
+        w.inbox.add(&message("b")).unwrap();
+        steps(&mut w).await;
+        {
+            // The model knows of the warning, so "10 more days" makes sense.
+            let calls = w.harness.model.calls.borrow();
+            let last = serde_json::to_string(calls.last().unwrap()).unwrap();
+            assert!(last.contains("they were told that it ends") && last.contains("Kept until"));
+        }
+        w.harness.care_for_jobs(now + 5 * day).unwrap();
+        assert_eq!(w.harness.jobs.of(&Person::Owner).unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warning_that_did_not_arrive_in_time_is_given_again() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.inbox.add(&message("a")).unwrap();
+        steps(&mut w).await;
+        made.send(ready(started(&mut orders).id)).ok().unwrap();
+        steps(&mut w).await;
+        let day = 24 * 60 * 60;
+        let now = unix_now().unwrap();
+        let kept =
+            |w: &Worker<FakeModel, FakeChannel>| w.harness.jobs.of(&Person::Owner).unwrap().len();
+        w.harness.care_for_jobs(now + 2 * day + 60).unwrap();
+        // The bot was off until after the end.
+        w.harness.care_for_jobs(now + 9 * day).unwrap();
+        let warning = w.harness.tasks.due(now + 9 * day).unwrap().unwrap();
+        assert_eq!(kept(&w), 1);
+        // It fails for good, so they still do not know.
+        w.harness.tasks.failed(&warning, now + 9 * day).unwrap();
+        let again = w.harness.tasks.due(now + 10 * day).unwrap().unwrap();
+        w.harness.tasks.failed(&again, now + 9 * day).unwrap();
+        w.harness.care_for_jobs(now + 11 * day).unwrap();
+        assert_eq!(kept(&w), 1);
+        let warning = w.harness.tasks.due(now + 11 * day).unwrap().unwrap();
+        // It arrived with one hour left.
+        w.harness
+            .tasks
+            .sent(&warning, now + 12 * day - 3600)
+            .unwrap();
+        w.harness.care_for_jobs(now + 12 * day + 3600).unwrap();
+        assert_eq!(kept(&w), 1);
+        w.harness.care_for_jobs(now + 13 * day).unwrap();
+        assert_eq!(kept(&w), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_jobs_command_shows_stops_keeps_and_erases() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.harness.contacts.save("x", "1", "Ana").unwrap();
+        let says = async |w: &mut Worker<FakeModel, FakeChannel>, person: Person, text: &str| {
+            let chat = person.chat();
+            let id = format!("{text} {}", w.inbox.count());
+            w.inbox
+                .add(&Incoming {
+                    person,
+                    chat,
+                    text: text.into(),
+                    ..message(&id)
+                })
+                .unwrap();
+            steps(w).await;
+            sent(w).pop().map(|(_, text)| text).unwrap_or_default()
+        };
+        assert!(
+            says(&mut w, Person::Owner, "/jobs")
+                .await
+                .contains("no jobs")
+        );
+        says(&mut w, Person::Owner, "make it").await;
+        let id = started(&mut orders).id;
+        assert!(
+            says(&mut w, Person::Owner, "/jobs")
+                .await
+                .contains("#1 Costs: being made")
+        );
+        // She sees and changes nothing of his.
+        let her = || contact("1", "Ana");
+        assert!(says(&mut w, her(), "/jobs").await.contains("no jobs"));
+        assert!(
+            says(&mut w, her(), "/jobs erase 1")
+                .await
+                .contains("no job #1")
+        );
+        assert!(says(&mut w, her(), "/jobs stop").await.contains("Nothing"));
+        assert!(orders.try_recv().is_err());
+
+        // From an earlier stop: it says nothing about what goes on now.
+        let (end, script) = (End::Stopped, String::new());
+        made.send(Made { id, end, script }).ok().unwrap();
+        steps(&mut w).await;
+        assert!(w.harness.jobs.working(&Person::Owner).unwrap().is_some());
+        assert!(
+            says(&mut w, Person::Owner, "/jobs stop")
+                .await
+                .contains("Stopped #1")
+        );
+        assert!(matches!(orders.try_recv(), Ok(Order::Stop(stopped)) if stopped == id));
+        // Also when it had just ended: they were told that it stopped.
+        made.send(ready(id)).ok().unwrap();
+        steps(&mut w).await;
+        assert!(sent(&w).is_empty());
+        assert!(
+            says(&mut w, Person::Owner, "/jobs keep 1 20")
+                .await
+                .contains("Kept until")
+        );
+        assert!(
+            says(&mut w, Person::Owner, "/jobs keep 1 9999")
+                .await
+                .contains("365")
+        );
+        assert!(
+            says(&mut w, Person::Owner, "/jobs what")
+                .await
+                .contains("/jobs keep")
+        );
+        assert!(
+            says(&mut w, Person::Owner, "/jobs erase 1")
+                .await
+                .contains("Erased")
+        );
+        assert!(w.harness.jobs.of(&Person::Owner).unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn erasing_a_job_that_is_going_stops_it_and_sends_nothing() {
+        let (mut w, mut orders, made) = with_maker(":memory:", &[costs()]);
+        w.inbox.add(&message("a")).unwrap();
+        steps(&mut w).await;
+        let id = started(&mut orders).id;
+        let mut erase = message("b");
+        erase.text = "/jobs erase all".into();
+        w.inbox.add(&erase).unwrap();
+        steps(&mut w).await;
+        assert!(matches!(orders.try_recv(), Ok(Order::Stop(stopped)) if stopped == id));
+        sent(&w);
+        made.send(ready(id)).ok().unwrap();
+        steps(&mut w).await;
+        assert!(sent(&w).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

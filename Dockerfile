@@ -27,8 +27,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates chromium chromium-sandbox iptables procps socat \
+      libreoffice-calc-nogui python3-docx python3-matplotlib python3-openpyxl python3-xlsxwriter \
     && rm -rf /var/lib/apt/lists/*
-RUN useradd --uid 10001 bot && useradd --uid 10002 --create-home browser \
+RUN useradd --uid 10001 bot && useradd --uid 10002 --create-home browser && useradd --uid 10003 maker \
     && mkdir /data && chown bot /data && chmod 700 /data \
     && install -d -o browser -g browser -m 0700 /home/browser/.agent-browser /home/browser/.agent-browser/kept
 ADD --checksum=sha256:02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603 --chmod=755 \
@@ -36,9 +37,11 @@ ADD --checksum=sha256:02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b
 ADD --checksum=sha256:6021eda5f2c95e37c7fc1966debccf3714f8740e2784ed9e9d0087b21a0ccf06 \
     https://github.com/stripe/smokescreen/releases/download/v1.0.1/smokescreen_v1.0.1_linux_amd64.tar.gz /tmp/smokescreen.tar.gz
 RUN tar -xzf /tmp/smokescreen.tar.gz -C /usr/local/bin --strip-components=1 --wildcards "*/smokescreen" && rm /tmp/smokescreen.tar.gz
-COPY --chmod=755 container/start container/account container/start-browser container/as-user container/browser-session container/chromium-sandboxed /usr/local/bin/
+COPY --chmod=755 container/start container/account container/start-browser container/start-workspace container/workspace container/maker container/as-user container/browser-session container/chromium-sandboxed /usr/local/bin/
 COPY container/never /usr/local/share/never-kept
-RUN mkdir /usr/local/share/no-files
+COPY container/office /usr/local/share/office
+# LibreOffice needs /tmp or /var/tmp, and "maker" may only write in /work. Nobody else uses this one.
+RUN mkdir /usr/local/share/no-files && rmdir /var/tmp && ln -s /work/.tmp /var/tmp
 COPY --from=documents /programs /usr/local/bin/
 COPY --from=build /assistant /usr/local/bin/assistant
 # Starts as root only to lock the browser in. The bot runs as "bot".

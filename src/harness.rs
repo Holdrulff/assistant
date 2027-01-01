@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
 use crate::browse::{self, CODE_PATIENCE, code_in, may_have_code};
@@ -15,7 +16,9 @@ use crate::desk::{Desk, Order, Report, State};
 use crate::documents::{self, Document};
 use crate::files::{self, File};
 use crate::inbox::Incoming;
+use crate::jobs::{self, Job, Jobs};
 use crate::llm::{Found, Model, Reply, Request, ToolCall};
+use crate::maker::{self, End, Made};
 use crate::memory::{Fact, Memory, Message};
 use crate::router::{MODEL_NAME, NoAnswer, Router, Work};
 use crate::tasks::{Tasks, unix_now};
@@ -33,6 +36,9 @@ const SUMMARY_WINDOW: i64 = 2 * 60 * 60;
 
 /// Seconds a proposal waits for a "yes".
 const PATIENCE: i64 = 10 * 60;
+
+/// A job is erased only this long after its warning arrived.
+const TIME_TO_ANSWER: i64 = 6 * 60 * 60;
 
 /// Written here and not by the model, so it is free and always right.
 const HELP: &str = "\
@@ -62,6 +68,10 @@ The AI models for our conversation. To change: /model qwen
 /effort
 How much the model thinks before answering. To change: /effort high
 
+/jobs
+What I made for you: files, charts, programs. Also: /jobs stop, /jobs keep 3 10 (for 10 days), \
+/jobs erase 3, /jobs erase all
+
 /instinct task
 Sends the task to Instinct. Example: /instinct order a pizza
 
@@ -71,7 +81,8 @@ This list.
 *Without a command*
 - yes (or sim): confirms what I asked. Anything else does not.
 - stop (or para): stops the browser.
-- You can send voice messages, photos and documents, and ask for a document.
+- You can send voice messages, photos and documents, and ask for a document, a spreadsheet, \
+a chart or a small program.
 - For everything else, just write. Example: remind me tomorrow at 9 to call the bank";
 
 const HELP_TRUSTED: &str = "\
@@ -79,7 +90,19 @@ const HELP_TRUSTED: &str = "\
 Sends the task to Instinct, another AI assistant, and brings the reply here. My owner sees both. \
 Example: /instinct find a dentist nearby
 
+/jobs
+What I made for you. Also: /jobs stop, /jobs keep 3 10 (for 10 days), /jobs erase 3
+
 For everything else, just write to me.";
+
+const HELP_CONTACT: &str = "\
+You need no commands: just write to me. I can also make spreadsheets, charts and documents.
+
+/jobs
+What I made for you. Also: /jobs stop, /jobs keep 3 10 (for 10 days), /jobs erase 3";
+
+const USE_JOBS: &str = "Use /jobs, /jobs stop, /jobs keep <number> <days>, /jobs erase <number> or \
+                        /jobs erase all.";
 
 const LOGIN: &str = "/login";
 
@@ -130,6 +153,23 @@ struct Browse {
 }
 
 #[derive(Deserialize)]
+struct Make {
+    task: String,
+    #[serde(default)]
+    title: String,
+    /// An earlier one, to go on with.
+    job: Option<i64>,
+    #[serde(default)]
+    with_files: bool,
+}
+
+#[derive(Deserialize)]
+struct Keep {
+    job: i64,
+    days: i64,
+}
+
+#[derive(Deserialize)]
 struct Search {
     question: String,
 }
@@ -165,6 +205,8 @@ pub enum Command {
     Model(String),
     /// See or choose how much it thinks. Holds what came after the command.
     Effort(String),
+    /// See, stop, keep or erase what was made. Holds what came after the command.
+    Jobs(String),
     /// A task for Instinct.
     Instinct(String),
 }
@@ -189,6 +231,7 @@ impl Command {
             "/accounts" => Some(Self::Accounts(rest.into())),
             "/model" => Some(Self::Model(rest.into())),
             "/effort" => Some(Self::Effort(rest.into())),
+            "/jobs" => Some(Self::Jobs(rest.into())),
             "/instinct" => Some(Self::Instinct(rest.into())),
             _ => None,
         }
@@ -218,6 +261,9 @@ pub struct Harness<M: Model> {
     pub files: HashMap<String, (Instant, Vec<File>)>,
     /// Made for the answer that is being written, and sent after it.
     pub documents: Vec<Document>,
+    /// What was made for each person, and the maker, which works beside the conversation.
+    pub jobs: Jobs,
+    pub maker: UnboundedSender<maker::Order>,
 }
 
 impl<M: Model> Harness<M> {
@@ -225,7 +271,8 @@ impl<M: Model> Harness<M> {
     pub fn command(&self, person: &Person, text: &str) -> Option<Command> {
         let command = Command::parse(text)?;
         let allowed = match command {
-            Command::Help => true,
+            // Each person sees only their own.
+            Command::Help | Command::Jobs(_) => true,
             Command::Instinct(_) => *person == Person::Owner || self.trusts(person),
             _ => *person == Person::Owner,
         };
@@ -238,7 +285,7 @@ impl<M: Model> Harness<M> {
         } else if self.trusts(person) {
             HELP_TRUSTED
         } else {
-            "You need no commands: just write to me."
+            HELP_CONTACT
         }
     }
 
@@ -582,8 +629,13 @@ impl<M: Model> Harness<M> {
                 if facts > 0 {
                     text += &format!(" I still know {facts} facts about you: see /memory.");
                 }
+                let jobs = self.jobs.of(person)?.len();
+                if jobs > 0 {
+                    text += &format!(" I still keep {jobs} things I made for you: see /jobs.");
+                }
                 return Ok(text);
             }
+            Some(Command::Jobs(rest)) => return self.jobs_command(person, &rest),
             Some(Command::Memory(rest)) => return self.memory_command(person, &rest),
             Some(Command::Tasks(rest)) => return self.tasks_command(&rest),
             Some(Command::Login(rest)) => return self.login(&rest),
@@ -620,6 +672,7 @@ impl<M: Model> Harness<M> {
         if let Some(tools) = tools.as_array_mut() {
             tools.push(web::definition());
             tools.push(documents::definition());
+            tools.extend(jobs::definitions());
             if self.files.contains_key(person.key()) {
                 tools.push(files::definition());
             }
@@ -666,6 +719,10 @@ impl<M: Model> Harness<M> {
                     self.read_files(person, call, &mut searches).await?
                 } else if call.function.name == documents::TOOL {
                     self.make_document(call).await
+                } else if call.function.name == jobs::MAKE {
+                    or_error(self.start_job(person, call))
+                } else if call.function.name == jobs::KEEP {
+                    or_error(self.keep_job(person, call))
                 } else if call.function.name == browse::TOOL && *person == Person::Owner {
                     self.browse(&messages, call, &mut searches)?
                 } else if call.function.name == browse::CLOSE && *person == Person::Owner {
@@ -751,6 +808,7 @@ impl<M: Model> Harness<M> {
             messages,
             tools,
             may_call,
+            max_tokens: None,
         };
         let work = match person {
             Person::Owner => Work::Conversation,
@@ -919,6 +977,206 @@ impl<M: Model> Harness<M> {
                 format!("Error: {error:#}")
             }
         }
+    }
+
+    /// Hands a job to the maker. Returns what the model should read.
+    fn start_job(&self, person: &Person, call: &ToolCall) -> Result<String> {
+        let asked: Make = serde_json::from_str(&call.function.arguments)?;
+        if asked.task.trim().is_empty() {
+            bail!("send a task");
+        }
+        let kept = match asked.job {
+            Some(id) => self.jobs.names(person, id)?,
+            None => Vec::new(),
+        };
+        let files = match asked.with_files {
+            true => self.files_for_job(person, &kept)?,
+            false => Vec::new(),
+        };
+        let now = unix_now()?;
+        let (id, task) = match asked.job {
+            None => (
+                self.jobs.begin(person, &asked.title, &files, now)?,
+                asked.task,
+            ),
+            Some(id) => {
+                let before = self.jobs.resume(person, id, &files, now)?;
+                let task = match before.question.as_str() {
+                    "" => format!("Then they asked: {}", asked.task),
+                    question => format!("You asked: {question}\nThey answered: {}", asked.task),
+                };
+                (id, task)
+            }
+        };
+        let task = self.jobs.add_to_task(id, &task)?;
+        let (files, script) = self.jobs.open_folder(id)?;
+        self.tell_maker(maker::Order::Start(maker::Job {
+            id,
+            task,
+            files,
+            script,
+            budget: self.budget(person),
+        }))?;
+        Ok(format!(
+            "Job #{id} started, beside you. The program sends the result to this chat when it is \
+             ready, or a question. Say in one short sentence that you are on it, and never that it \
+             is done."
+        ))
+    }
+
+    /// What they have just sent, with names of ours that are still free.
+    fn files_for_job(&self, person: &Person, kept: &[String]) -> Result<Vec<Document>> {
+        let Some((_, files)) = self.files.get(person.key()) else {
+            bail!("there is no file anymore. Ask them to send it again");
+        };
+        let numbers = kept.iter().filter_map(|name| jobs::sent_number(name));
+        let last = numbers.max().unwrap_or(0);
+        let named = files.iter().zip(last + 1..).map(|(file, number)| Document {
+            name: format!("file{number}.{}", file.ending),
+            mime: files::mime(&file.ending),
+            bytes: file.bytes.clone(),
+        });
+        Ok(named.collect())
+    }
+
+    fn keep_job(&self, person: &Person, call: &ToolCall) -> Result<String> {
+        let asked: Keep = serde_json::from_str(&call.function.arguments)?;
+        let until = self.jobs.keep(person, asked.job, asked.days, unix_now()?)?;
+        Ok(format!("Kept until {}.", self.tasks.local(until)?))
+    }
+
+    fn tell_maker(&self, order: maker::Order) -> Result<()> {
+        if self.maker.send(order).is_err() {
+            bail!("the helper that makes files is not there");
+        }
+        Ok(())
+    }
+
+    fn jobs_command(&self, person: &Person, rest: &str) -> Result<String> {
+        let words: Vec<_> = rest.split_whitespace().collect();
+        let number = |text: &str| text.trim_start_matches('#').parse::<i64>().ok();
+        let working = self.jobs.working(person)?;
+        let stop = |id| self.tell_maker(maker::Order::Stop(id));
+        Ok(match words.as_slice() {
+            [] => {
+                let jobs = self.jobs.of(person)?;
+                if jobs.is_empty() {
+                    return Ok("There are no jobs.".into());
+                }
+                let list = jobs::describe(&jobs, |at| self.tasks.local(at))?;
+                format!("What I made for you:{list}\n\n{USE_JOBS}")
+            }
+            ["stop"] => match working {
+                Some(id) => {
+                    stop(id)?;
+                    // From now on, whatever it made is not sent.
+                    self.jobs.end(id, jobs::State::Failed, "", "", &[])?;
+                    format!("Stopped #{id}.")
+                }
+                None => "Nothing is being made.".into(),
+            },
+            ["erase", "all"] => {
+                working.map(stop).transpose()?;
+                format!("Erased {} jobs.", self.jobs.erase_all(person)?)
+            }
+            ["erase", id] => {
+                let Some(id) = number(id) else {
+                    return Ok(USE_JOBS.into());
+                };
+                working
+                    .filter(|working| *working == id)
+                    .map(stop)
+                    .transpose()?;
+                match self.jobs.erase(person, id)? {
+                    true => format!("Erased #{id}."),
+                    false => format!("There is no job #{id}."),
+                }
+            }
+            ["keep", id, days] => {
+                let (Some(id), Some(days)) = (number(id), number(days)) else {
+                    return Ok(USE_JOBS.into());
+                };
+                match self.jobs.keep(person, id, days, unix_now()?) {
+                    Ok(until) => format!("Kept until {}.", self.tasks.local(until)?),
+                    Err(error) => format!("Not changed: {error:#}."),
+                }
+            }
+            _ => USE_JOBS.into(),
+        })
+    }
+
+    /// What to send when a job ended. Nothing if it was erased or stopped meanwhile.
+    pub fn take_made(&self, made: Made) -> Result<Option<(Job, String, Vec<Document>)>> {
+        let (state, question, files) = match &made.end {
+            // The command told them, and the job may already be going on again.
+            End::Stopped => return Ok(None),
+            End::Done { files, .. } => (jobs::State::Sending, "", files.clone()),
+            End::Asks(question) => (jobs::State::Asks, question.as_str(), Vec::new()),
+            End::Failed(_) => (jobs::State::Failed, "", Vec::new()),
+        };
+        let ended = self
+            .jobs
+            .end(made.id, state, question, &made.script, &files)?;
+        let Some(job) = ended else {
+            return Ok(None);
+        };
+        let (id, title) = (job.id, &job.title);
+        let text = match made.end {
+            End::Done { note, .. } => {
+                let until = self.tasks.local(job.expires_at)?;
+                format!("{note}\n\n📁 #{id} {title}, kept until {until}")
+            }
+            End::Asks(question) => question,
+            End::Failed(why) => format!("I could not make #{id} {title}: {why}"),
+            End::Stopped => return Ok(None),
+        };
+        Ok(Some((job, text, files)))
+    }
+
+    /// Tells about jobs that end soon, and erases the old ones.
+    pub fn care_for_jobs(&self, now: i64) -> Result<()> {
+        for job in self.jobs.over(now)? {
+            match self.tasks.arrived_at(job.warned)? {
+                // It came late, as when the bot was off.
+                Some(at) if at > now - TIME_TO_ANSWER => {}
+                Some(_) => {
+                    self.jobs.erase(&job.person, job.id)?;
+                }
+                // Its date is gone.
+                None => {
+                    self.tasks.cancel(job.warned)?;
+                    self.jobs.not_warned(job.id)?;
+                }
+            }
+        }
+        self.jobs.erase_old(now)?;
+        for job in self.jobs.ending(now)? {
+            let until = self.tasks.local(job.expires_at)?;
+            let text = format!(
+                "📁 #{} ({}) will be erased at {until}. To keep it, tell me for how many more days.",
+                job.id, job.title
+            );
+            // First the notice: twice is better than never.
+            let notice = self.tasks.notice(&text, now)?;
+            self.jobs.warned(&job, notice)?;
+        }
+        Ok(())
+    }
+
+    /// What to say to each person whose job was cut by a restart.
+    pub fn recover_jobs(&self) -> Result<Vec<(Person, String)>> {
+        let cut = self.jobs.recover()?.into_iter().map(|job| {
+            let what = match job.state {
+                jobs::State::Sending => "the files may not have arrived",
+                _ => "it was cut in the middle",
+            };
+            let text = format!(
+                "I restarted while I was on #{} {}: {what}. Ask me again if you still need it.",
+                job.id, job.title
+            );
+            (job.person, text)
+        });
+        Ok(cut.collect())
     }
 
     /// Passes a task on to the operator. Returns what the model should read.
@@ -1248,8 +1506,15 @@ impl<M: Model> Harness<M> {
                  in one sentence what it is and ask what they want. If you do not have \
                  read_file, there is no file anymore: ask them to send it again. You cannot see \
                  videos, stickers or places on a map. When they ask for a file, make it with \
-                 make_document: without that call there is none. You cannot create or change \
-                 pictures, or answer with your voice.\n\n\
+                 make_document: without that call there is none. That is for plain text with \
+                 titles and simple tables. For a spreadsheet, a chart, sums over a file that they \
+                 sent, a file turned into another type, or a small program, use make, every time: \
+                 a helper does it beside you and the program sends the result. It opens their files \
+                 itself, so do not read them before. You do not know how it goes, so never say that it is done, and do not write a program in your answer. \
+                 To change or send again what it made, or to answer its question, call make with \
+                 the number of the job. You cannot draw or change pictures, or answer with your \
+                 voice. They can send /jobs as a message of its own to see what was made, with \
+                 /jobs stop, /jobs keep <number> <days> and /jobs erase <number>.\n\n\
                  You can look things up on the internet with web, and read pages whose link the \
                  person sends. A link alone means they want a summary. Only say what web returned: \
                  if it found nothing or failed, say so instead of guessing. The program shows the \
@@ -1271,6 +1536,7 @@ impl<M: Model> Harness<M> {
                      /accounts - lists the sites you can sign in to, and how to sign out of one\n\
                      /model <name> - lists the AI models you can run on, or changes to one\n\
                      /effort <level> - shows or changes how much you think before answering\n\
+                     /jobs - lists what was made for them, and how to stop, keep or erase it\n\
                      /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
                      its replies back here\n\
                      There are no other commands. You also answer the contacts saved on the bot's phone, \
@@ -1294,6 +1560,12 @@ impl<M: Model> Harness<M> {
                          program around you runs it, not you: it sends the task to Instinct, another \
                          AI assistant, and brings the reply back here. Your owner sees both.";
             }
+        }
+        let jobs = self.jobs.of(person)?;
+        if !jobs.is_empty() {
+            text += "\n\nJobs of make, for this person. They are erased at the end of their time: \
+                     if they ask to keep one longer, use keep_job with the days that they chose.";
+            text += &jobs::describe(&jobs, |at| self.tasks.local(at))?;
         }
         text += &self.memory_instructions(person)?;
         Ok(text)
@@ -1335,6 +1607,11 @@ impl<M: Model> Harness<M> {
             self.limits.daily_budget_usd
         ))
     }
+}
+
+/// What the model reads.
+fn or_error(result: Result<String>) -> String {
+    result.unwrap_or_else(|error| format!("Error: {error:#}"))
 }
 
 fn changes_memory(call: &ToolCall) -> bool {
@@ -1666,6 +1943,8 @@ pub(crate) mod tests {
             },
             files: HashMap::new(),
             documents: Vec::new(),
+            jobs: Jobs::open(":memory:").unwrap(),
+            maker: tokio::sync::mpsc::unbounded_channel().0,
         }
     }
 
@@ -1732,6 +2011,7 @@ pub(crate) mod tests {
             "/login",
             "/accounts",
             "/instinct",
+            "/jobs",
             "/model",
             "/effort",
         ] {
@@ -1741,7 +2021,10 @@ pub(crate) mod tests {
         let wife = h.handle(&contact(TRUSTED, "Bia"), "/help").await.unwrap();
         assert!(wife.contains("/instinct") && !wife.contains("/memory"));
         let other = h.handle(&contact("1", "Ana"), "/help").await.unwrap();
-        assert!(!other.contains('/'), "{other}");
+        assert!(
+            other.matches("\n/").eq(["\n/"]) && other.contains("\n/jobs"),
+            "{other}"
+        );
         assert!(h.model.calls.borrow().is_empty());
     }
 

@@ -18,6 +18,8 @@ pub const MODEL_NAME: &str = "{the model that answers}";
 /// How long to wait when another model can take over, and when none can.
 const WAIT: Duration = Duration::from_secs(25);
 const LAST_WAIT: Duration = Duration::from_secs(60);
+/// A script takes longer to write than an answer.
+const MAKE_WAIT: Duration = Duration::from_secs(120);
 
 /// How long a model that failed is left alone.
 const REST: Duration = Duration::from_secs(5 * 60);
@@ -36,6 +38,8 @@ pub enum Work {
     Conversation,
     /// A contact's. They did not accept the free models, which learn from what they get.
     Contact,
+    /// Files for anybody. What they sent may be in it, so it is as private as a contact.
+    Make,
     /// The browser's operator.
     Browser,
     /// The same, with one of the owner's accounts involved.
@@ -48,7 +52,7 @@ impl Work {
         match self {
             Self::Conversation => vec![chosen, SUPER, INKLING, QWEN, DEEPSEEK],
             Self::Browser => vec![SUPER, DEEPSEEK],
-            Self::Contact | Self::Account => vec![DEEPSEEK],
+            Self::Contact | Self::Make | Self::Account => vec![DEEPSEEK],
         }
     }
 
@@ -116,7 +120,8 @@ impl Router {
         let all = self.order(memory, work)?;
         let order = self.awake(all.clone());
         for (index, spec) in order.iter().enumerate() {
-            let worst = spec.worst_case(request.messages, request.tools, self.max_output_tokens)?;
+            let longest = request.max_tokens.unwrap_or(self.max_output_tokens);
+            let worst = spec.worst_case(request.messages, request.tools, longest)?;
             // A free model still answers after the money is over.
             if worst > 0.0 && memory.spent_today()? + worst > budget {
                 return Ok(None);
@@ -132,6 +137,7 @@ impl Router {
                 ..*request
             };
             let wait = match index + 1 < order.len() {
+                _ if work == Work::Make => MAKE_WAIT,
                 true => WAIT,
                 false => LAST_WAIT,
             };
@@ -391,6 +397,7 @@ mod tests {
                 messages: &messages,
                 tools: &Value::Null,
                 may_call: true,
+                max_tokens: None,
             };
             let (model, memory) = (&self.model, &self.memory);
             self.router.ask(model, memory, work, 1.0, &request).await

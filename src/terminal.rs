@@ -7,12 +7,14 @@ use crate::contacts::Person;
 use crate::desk::{Report, State};
 use crate::harness::{Decision, Harness};
 use crate::llm::Model;
+use crate::maker::Made;
 use crate::tasks::unix_now;
 
 /// Chat without WhatsApp, to try things out.
 pub async fn run(
     mut harness: Harness<impl Model>,
     mut reports: UnboundedReceiver<Report>,
+    mut made: UnboundedReceiver<Made>,
 ) -> Result<()> {
     println!("Go ahead. To leave: /quit");
     let mut line = String::new();
@@ -44,6 +46,18 @@ pub async fn run(
                 }
                 for document in harness.documents.drain(..) {
                     println!("\n({}, {} bytes)", document.name, document.bytes.len());
+                }
+                while harness.jobs.working(&Person::Owner)?.is_some() {
+                    let Some(done) = made.recv().await else {
+                        break;
+                    };
+                    if let Some((job, text, files)) = harness.take_made(done)? {
+                        println!("\nbot> {text}");
+                        for file in files {
+                            println!("({}, {} bytes)", file.name, file.bytes.len());
+                        }
+                        harness.jobs.arrived(job.id)?;
+                    }
                 }
                 // Messages are not sent from here, so they cannot be confirmed. Buttons can.
                 harness.tasks.drop_proposal()?;

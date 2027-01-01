@@ -1,0 +1,192 @@
+#!/usr/bin/python3 -I
+"""Does one thing in the workspace, as the user "maker": see "workspace", which starts it and
+then ends everything of this user. Usage: maker <do> <name>, with the content on stdin.
+
+Answers a line of JSON and then `size` bytes. A script can forge that, so nobody trusts it."""
+import json
+import os
+import resource
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+WORK = "/work"
+SCRIPT = ".script.py"
+MIB = 1024 * 1024
+MAX_FILE = 20 * MIB
+SECONDS = 30
+# For LibreOffice, and then for reading what it made.
+OFFICE_SECONDS, SHOW_SECONDS = 25, 8
+# Of what a script prints, how much goes back from its start and from its end.
+FIRST, LAST = 1_500, 2_500
+ENVIRONMENT = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "HOME": WORK + "/.home",
+    "TMPDIR": WORK + "/.tmp",
+    "LANG": "C.UTF-8",
+    "MPLBACKEND": "Agg",
+    "OPENBLAS_NUM_THREADS": "1",
+}
+# Prints the start and the end of each sheet, with the results of the formulas.
+SHOW = """
+import openpyxl, sys
+for sheet in openpyxl.load_workbook(sys.argv[1], data_only=True).worksheets[:8]:
+    print("Sheet", sheet.title, sheet.dimensions, "charts:", len(sheet._charts))
+    last = sheet.max_row
+    for number, row in enumerate(sheet.iter_rows(max_col=12, values_only=True), 1):
+        if 15 < number <= last - 5:
+            if number == 16: print("...")
+            continue
+        cells = ["" if cell is None else str(cell)[:40] for cell in row]
+        if any(cells): print(number, " | ".join(cells))
+"""
+
+
+def kill_all():
+    """Everything of this user but this program, so that only the files are left to answer."""
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def limits():
+    resource.setrlimit(resource.RLIMIT_AS, (700 * MIB, 700 * MIB))
+    resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (60 * MIB, 60 * MIB))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def files():
+    """What is in the folder, without hidden files, folders and links."""
+    found = []
+    for entry in os.scandir(WORK):
+        if entry.is_file(follow_symlinks=False) and not entry.name.startswith("."):
+            found.append([entry.name, entry.stat(follow_symlinks=False).st_size])
+    return sorted(found)[:50]
+
+
+def prepare():
+    for folder in (".home", ".tmp"):
+        os.makedirs(os.path.join(WORK, folder), exist_ok=True)
+
+
+def run(script):
+    with open(os.path.join(WORK, SCRIPT), "wb") as file:
+        file.write(script)
+    process = subprocess.Popen(
+        ["/usr/bin/python3", SCRIPT], cwd=WORK, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limits)
+    first, last = b"", b""
+    end = time.monotonic() + SECONDS
+    pipe = process.stdout.fileno()
+    os.set_blocking(pipe, False)
+    with selectors.DefaultSelector() as selector:
+        selector.register(pipe, selectors.EVENT_READ)
+        while time.monotonic() < end:
+            # What it left running may keep the pipe open.
+            over = process.poll() is not None
+            if not selector.select(0 if over else 0.2):
+                if over:
+                    break
+                continue
+            part = os.read(pipe, 65536)
+            if not part:
+                break
+            room = FIRST - len(first)
+            first += part[:room]
+            last = (last + part[room:])[-LAST - 1:]
+    late = False
+    try:
+        process.wait(max(0.1, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        late = True
+    kill_all()
+    code = process.wait()
+    middle = b"\n[...]\n" if len(last) > LAST else b""
+    return {"exit": code, "late": late}, first + middle + last[-LAST:]
+
+
+def recalculate(name):
+    """Saves the spreadsheet with the result of each formula. Answers with some of its rows."""
+    office, out = os.path.join(WORK, ".office"), os.path.join(WORK, ".out")
+    shutil.rmtree(office, ignore_errors=True)
+    shutil.copytree("/usr/local/share/office", office)
+    shutil.rmtree(out, ignore_errors=True)
+    subprocess.run(
+        ["soffice", "-env:UserInstallation=file://" + office, "--headless", "--convert-to",
+         "xlsx:Calc MS Excel 2007 XML", "--outdir", out, os.path.join(WORK, name)],
+        cwd=WORK, env=ENVIRONMENT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=OFFICE_SECONDS, check=True)
+    os.replace(os.path.join(out, name), os.path.join(WORK, name))
+    try:
+        shown = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c", SHOW, name], cwd=WORK, env=ENVIRONMENT,
+            preexec_fn=limits, stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=SHOW_SECONDS, check=True).stdout
+    except subprocess.SubprocessError:
+        shown = b"(too big to show here: read it with a script)"
+    return {}, shown[:12_000]
+
+
+def get(name):
+    opened = os.open(os.path.join(WORK, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(opened, "rb") as file:
+        if not stat.S_ISREG(os.fstat(opened).st_mode):
+            raise ValueError("not a file")
+        content = file.read(MAX_FILE + 1)
+    if len(content) > MAX_FILE:
+        raise ValueError("too big")
+    return {}, content
+
+
+def put(name, content):
+    with open(os.path.join(WORK, name), "xb") as file:
+        file.write(content)
+    return {}, b""
+
+
+def clear():
+    # A script may have locked its folders, or made them too deep for Python.
+    subprocess.run(["chmod", "-R", "u+rwX", WORK], stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["find", WORK, "-mindepth", "1", "-delete"], check=True)
+    return {}, b""
+
+
+def answer(do, name, body):
+    if name != os.path.basename(name) or name in (".", ".."):
+        raise ValueError("bad name")
+    if do == "clear":
+        return clear()
+    prepare()
+    match do:
+        case "run":
+            return run(body)
+        case "recalculate":
+            return recalculate(name)
+        case "get":
+            return get(name)
+        case "put":
+            return put(name, body)
+    raise ValueError("unknown request")
+
+
+def main():
+    # When memory ends, the scripts go first and never the bot.
+    with open("/proc/self/oom_score_adj", "w") as score:
+        score.write("1000")
+    os.nice(10)
+    try:
+        result, content = answer(sys.argv[1], sys.argv[2], sys.stdin.buffer.read())
+        result.update(ok=True, files=files())
+    except Exception as error:
+        result, content = {"ok": False, "why": f"{type(error).__name__}: {error}"[:300]}, b""
+    result["size"] = len(content)
+    sys.stdout.buffer.write(json.dumps(result).encode() + b"\n" + content)
+
+
+main()

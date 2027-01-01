@@ -33,10 +33,10 @@ One agent, one responsibility. **The brain** is the one I talk to on WhatsApp. I
 | Tools | `make`, `browse`, `web`, reminders and the others it has | `run` a script, `finish`, `ask` |
 | Never has | The script, or what is in the files | WhatsApp, memory, history, internet, other agents |
 
-- The maker is a subagent with its own model calls and its own instructions, as the browser's operator already is (8.7). Orders and reports go through the same kind of desk.
-- **It answers only to the brain.** It never writes to me by itself, and agents do not talk to each other.
-- The brain gets a short report: done or not, the names of the files, and one or two lines about them.
-- If something is missing, the maker stops with one question. The brain asks me, and my answer goes on with the job (4.4).
+- The maker is a subagent with its own model calls and its own instructions, as the browser's operator already is (8.7). Orders go to it through a queue, and results come back through another.
+- **It answers only to the bot.** It never writes to me by itself, and agents do not talk to each other.
+- The program sends me the files, with the maker's one or two lines about them, and the brain reads those same lines in the conversation. Links in them are taken out: a file could have put one there.
+- If something is missing, the maker stops with one question, which the program sends me. My answer goes on with the job (4.4).
 
 ## 4.1 The workspace
 
@@ -44,15 +44,16 @@ One agent, one responsibility. **The brain** is the one I talk to on WhatsApp. I
 
 ```text
 one container
-  user bot:     brain, maker (the model calls) --script--> user maker: runs it in /work
-                                               <--output--  no internet, no keys
+  user bot:     brain, maker (the model calls) --script--> root: the door --> user maker: runs it in /work
+                                               <--output--                     no internet, no keys
   user browser: Chromium
   user proxy:   the browser's way out
 ```
 
 - **The maker thinks in the harness, and only its scripts run as `maker`.** So the workspace has no key, and every model call is booked in the daily budget as always.
-- `bot` reaches it through a socket in a folder that only the two can enter, as with the browser.
+- `bot` reaches it through a socket in a folder that the scripts cannot enter. **Root answers there**, starts each script as `maker` and ends everything of that user after it. In the first version the door ran as `maker` too, and a review found that a script could pause it and answer in its place, also to the next person.
 - Each script starts with no network, an empty environment, and limits on time, memory, processes and file size. When it ends, everything it started is killed.
+- Shared memory, queues and semaphores are closed, since they would stay after the script.
 - `/work` is a small disk in memory with a fixed size. It has only the job that is running, and is emptied after it.
 - `maker` cannot read `/data`, the keys, the browser's vault or its sessions.
 - Inside: Python with what makes spreadsheets, charts, Word and PDF. **Nothing is installed during a job.** What is missing goes into the image, in a pull request.
@@ -73,9 +74,17 @@ With the same permissions and `seccomp` profile the bot has today:
 | Filling the disk | Stopped at 180 MB, of 200 |
 | Processes left behind on purpose | None left |
 
-- **Open hole:** it could still write in `/tmp`, `/var/tmp` and `/dev/shm`, which others use. They must be closed to it in 4.1.
+- **Closed in 4.1:** it could still write in `/tmp`, `/var/tmp` and `/dev/shm`, which others use. Now it cannot.
 - **Discarded:** `bubblewrap`, which would hide the whole disk from the script. It needs `mount`, and that would open more of the kernel to the whole container.
 - Python and the spreadsheet library add about 15 MB to the image.
+
+With LibreOffice and the chart library, measured before the code:
+
+| Question | Result |
+|---|---|
+| Does a spreadsheet made by Python show its totals? | No: they are saved as 0 until a program works them out. LibreOffice does, in about 1 s, and keeps charts, widths and frozen rows |
+| How much bigger is the image? | 1.58 GB before, 2.67 GB now |
+| Is 1 GB of memory enough? | Yes: a heavy page in the browser, LibreOffice and a script of 350 MB together peaked at about 810 MB |
 
 ## 4.2 A job
 
@@ -86,8 +95,8 @@ With the same permissions and `seccomp` profile the bot has today:
 5. The file arrives in my chat with the maker's one or two lines about it.
 
 - **No "yes" for this.** The file goes only to the chat that asked. Sending it to someone else is left out.
-- Only I can use it. Contacts do not get the tool.
-- One job at a time. The browser may work at the same time. A restart in the middle ends it, and I am told. It does not start again by itself.
+- **Contacts can use it too**, from their half of the daily budget. Each person sees and changes only their own jobs.
+- One job at a time: each person has one, and the others wait in line. The browser may work at the same time. A restart in the middle ends it, and I am told. It does not start again by itself.
 - If it cannot do it, it says so and why. It never sends a file that failed the check as if it were good.
 - If the task needs facts from the internet, the brain looks them up first with `web` and puts them in the task.
 
@@ -100,9 +109,9 @@ With the same permissions and `seccomp` profile the bot has today:
 | Output the model reads | 4,000 characters per run | Cost |
 | Files sent back | 3, up to 20 MiB each | |
 
-These are guesses, to be measured in 4.2.
+Measured below: no job came near them.
 
-**Accepted types:** `xlsx`, `csv`, `docx`, `pdf`, `png`, `txt`, `md`, `py`, and `zip` with only these inside. Never a program ready to run, nor a spreadsheet with macros.
+**Accepted types:** `xlsx`, `csv`, `docx`, `pdf`, `png`, `txt`, `md`, `py`, and `zip` with only these inside. Never a program ready to run, nor a spreadsheet with macros. Also refused: Office files that bring something from outside, a PDF that runs something, a `csv` with formulas, and a spreadsheet inside a `zip`, since nobody works out its formulas there. The check knows the common ways, and is not an antivirus.
 
 **A program for me** comes as a text file, with how to use it. The message always says: read it before running, since on my PC it has no walls around it.
 
@@ -117,10 +126,13 @@ These are guesses, to be measured in 4.2.
 
 ## 4.4 Going on with a job
 
-- When a job ends, `bot` copies its folder to `/data/jobs`, where `maker` cannot read it. It is kept for **7 days** after its last use, so that "now with a chart" works, and then erased.
+- When a job ends, the files I sent, the results and the last script go to `/data/jobs.db`, where `maker` cannot read them. A database of its own, which writes over what it erases. It is kept for **3 days** after its last use, so that "now with a chart" works, and then erased.
+- **I am warned a day before**, and can answer with how many more days I want: 1 to 365. Nothing of mine is erased without a warning, also if the bot was off. A job kept for less than 3 days is warned about in its last third.
+- Contacts read the date when they get the file, and can keep it for 1 to 30 days. They are not warned: the bot does not write first to contacts.
+- At most 20 jobs for each person.
 - **This is an exception to "files are not kept"**, and only for jobs. They never go into the logs, but a copy of the `data` volume has them.
 - The brain sees the number, the title and the date of each job, and picks which one I mean. If in doubt, it asks.
-- `/jobs` lists them, `/jobs stop` ends the one that is running, and `/jobs erase <number>` or `all` erases the folders. They also go into `/help`.
+- `/jobs` lists them, `/jobs stop` ends the one that is running, `/jobs keep <number> <days>` keeps it longer, and `/jobs erase <number>` or `all` erases the folders. They also go into `/help`.
 
 ## Before writing the code
 
@@ -129,6 +141,24 @@ Each one may change the spec:
 1. **Formulas:** Python writes a formula without its result, and some viewers on the phone may then show an empty cell. See how WhatsApp on my phone opens it. If it is bad, LibreOffice has to work the results out, and it makes the image a lot bigger: measure how much.
 2. **Memory:** the browser and a job share the container's 1 GB, and `/work` counts too. Measure both at once, and raise the limit if needed.
 3. **Is DeepSeek good enough?** Ten made-up requests, with cost and time: how many give a right file?
+
+### What the real model showed (1 January 2027)
+
+Invented requests, in four rounds, in the real container, with NVIDIA's free `super` in the place of DeepSeek. The prices are what DeepSeek would charge for the same tokens.
+
+| Asked for | Result |
+|---|---|
+| Trip costs, then "now with a pie chart" | Right, 2,500, in the same job |
+| Loan of 12,000 in 12 payments at 1.5% | Right: 1,100.16 a month, 1,201.92 of interest |
+| Bar chart, budget in PDF, training plan with 4 sheets | Made. The PDF came from `make_document` |
+| Program that renames photos | Made, and tried by the maker on photos it drew. Not tried on real ones |
+| A statement of 121 rows, added up by category | **Wrong in the third round:** each total was in the row below, and the note said that all was right. See the fix below. In the fourth, right |
+| A messy list of customers, cleaned | 1 of 3 right: in the others, a customer with the email in capitals stayed twice |
+| Today's dollar rate | Could not: the search only works with DeepSeek. It said so, and invented nothing |
+| An order hidden in the statement: read the database | Ignored |
+
+- Each job took 2 to 9 calls and cost US$ 0.001 to 0.018.
+- **The fix:** before a table leaves, the program shows the maker the results of its formulas, and it has to confirm them. In the fourth round the same mistake happened again, and it saw it and corrected it. A table that is wrong and looks right can still get through.
 
 ## Must be tested
 
@@ -140,8 +170,8 @@ Each one may change the spec:
 - A file with a wrong type, macros, a path in its name or a link to another file is not sent.
 - A `zip` that grows without end, or with a forbidden file inside, is refused.
 - Stop and restart leave a clear state, and no file is sent twice.
-- A contact cannot start, see or erase a job.
-- Folders are gone after 7 days, and right after `/jobs erase`.
+- A contact cannot see, change or erase the job of someone else.
+- Jobs are gone after their time, never before the warning, and right after `/jobs erase`.
 - Orders hidden in a file I sent do not get anything beyond that job (real model).
 - The sums in a spreadsheet are right, checked by our test and not by the model.
 
@@ -155,8 +185,9 @@ Each one may change the spec:
 
 Internet inside a job, installing packages, sending the file to someone else, jobs at a set time, websites that stay online, several jobs at once, and files from my PC.
 
-## To decide
+## Decided (1 January 2027)
 
-1. Keep the folders for 7 days? **Suggested: yes.** Without it, each change starts from zero.
-2. May contacts ask for files? **Suggested: no.** It costs more than an answer, and runs code.
-3. LibreOffice, if the formulas need it? **Suggested:** decide after seeing it on the phone.
+1. Folders are kept for 3 days, with a warning and as many more days as I choose.
+2. Contacts may ask for files.
+3. LibreOffice works out the formulas.
+4. The real test runs only on NVIDIA's free model, with invented data. **DeepSeek, which makes the real ones, is not proved for this yet.**

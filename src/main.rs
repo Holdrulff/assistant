@@ -8,11 +8,14 @@ mod files;
 mod harness;
 mod inbox;
 mod instinct;
+mod jobs;
 mod llm;
+mod maker;
 mod memory;
 mod models;
 mod operator;
 mod pacer;
+mod results;
 mod router;
 mod tasks;
 mod terminal;
@@ -20,9 +23,11 @@ mod tools;
 mod web;
 mod whatsapp;
 mod worker;
+mod workspace;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -32,13 +37,16 @@ use config::Config;
 use contacts::Contacts;
 use desk::Desk;
 use harness::Harness;
+use jobs::Jobs;
 use llm::Api;
+use maker::Maker;
 use memory::Memory;
 use operator::Operator;
 use router::Router;
 use tasks::Tasks;
 use tokio::sync::mpsc::unbounded_channel;
 use whatsapp::Owner;
+use workspace::Room;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -64,6 +72,18 @@ async fn main() -> Result<()> {
         reports: told,
         seen: Cell::new(0),
     };
+    let (maker, tasks) = unbounded_channel();
+    let (finished, made) = unbounded_channel();
+    let maker_agent = Maker {
+        model: model.clone(),
+        router: router.clone(),
+        memory: Memory::open(&config.db_path)?,
+        workspace: Box::new(Room),
+        utc_offset: config.utc_offset.clone(),
+        made: finished,
+    };
+    let jobs_path = Path::new(&config.db_path).with_file_name("jobs.db");
+    let jobs = Jobs::open(&jobs_path.to_string_lossy()).context("could not open the jobs")?;
     let harness = Harness {
         model,
         router,
@@ -80,6 +100,8 @@ async fn main() -> Result<()> {
         limits: config.limits,
         files: HashMap::new(),
         documents: Vec::new(),
+        jobs,
+        maker,
     };
 
     let talk = async {
@@ -88,7 +110,7 @@ async fn main() -> Result<()> {
                 let owner = Owner::parse(&config.owner_number)?;
                 whatsapp::run(
                     harness,
-                    reports,
+                    (reports, made),
                     owner,
                     config.instinct_number,
                     &config.db_path,
@@ -97,12 +119,15 @@ async fn main() -> Result<()> {
                 )
                 .await
             }
-            Some("terminal") => terminal::run(harness, reports).await,
+            Some("terminal") => terminal::run(harness, reports, made).await,
             Some(other) => bail!("unknown mode: {other}. Use nothing (WhatsApp) or \"terminal\""),
         }
     };
     // Side by side on the same thread: while one waits, the other goes on.
-    side_by_side(talk, operator.run(orders)).await
+    let helpers = async {
+        tokio::join!(operator.run(orders), maker_agent.run(tasks));
+    };
+    side_by_side(talk, helpers).await
 }
 
 async fn side_by_side(

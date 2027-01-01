@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""The door of the workspace. For each request it starts "maker", which works as another user,
+and then kills everything of that user, so nothing survives a script. Runs as root: a script can
+neither stop it nor take its place.
+
+A request is a line of JSON with what to do, and then `size` bytes. So is the answer, which comes
+from "maker" as it is."""
+import json
+import os
+import pwd
+import selectors
+import signal
+import socket
+import subprocess
+import time
+
+DOOR = "/run/maker/door"
+MIB = 1024 * 1024
+MAX_FILE = 20 * MIB
+# The 30 of a script, and some to start and to answer.
+SECONDS = 40
+MAKER = pwd.getpwnam("maker").pw_uid
+
+
+def alive():
+    """Whether that user still has a program. Looks at each thread: a program whose first one
+    ended looks dead."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for thread in os.listdir(f"/proc/{pid}/task"):
+                # Its name can have any byte.
+                with open(f"/proc/{pid}/task/{thread}/status", "rb") as file:
+                    status = dict(line.split(b":", 1) for line in file if b":" in line)
+                if MAKER in map(int, status[b"Uid"].split()) and status[b"State"].split()[0] not in b"ZX":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def kill_all():
+    end = time.monotonic() + 10
+    while True:
+        # All at once, or a program that keeps starting others would escape.
+        child = os.fork()
+        if child == 0:
+            try:
+                os.setresuid(MAKER, MAKER, MAKER)
+                os.kill(-1, signal.SIGKILL)
+            finally:
+                os._exit(0)
+        # What it came to kill may stop it first.
+        _, status = os.waitpid(child, os.WUNTRACED)
+        if os.WIFSTOPPED(status):
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        if not alive():
+            return
+        if time.monotonic() > end:
+            raise RuntimeError("something of the last script is still running")
+        time.sleep(0.01)
+
+
+def work(do, name, body):
+    maker = subprocess.Popen(
+        ["as-user", "maker", "env", "-i", "PATH=" + os.environ["PATH"], "maker", do, name],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    answer = b""
+    try:
+        # It reads everything before it starts a script.
+        maker.stdin.write(body)
+        maker.stdin.close()
+        end = time.monotonic() + SECONDS
+        with selectors.DefaultSelector() as selector:
+            selector.register(maker.stdout, selectors.EVENT_READ)
+            while len(answer) < MAX_FILE + MIB and selector.select(max(0, end - time.monotonic())):
+                part = os.read(maker.stdout.fileno(), MIB)
+                if not part:
+                    break
+                answer += part
+    finally:
+        kill_all()
+        maker.wait()
+        maker.stdout.close()
+    return answer
+
+
+def serve(talk):
+    talk.settimeout(60)
+    with talk, talk.makefile("rwb") as stream:
+        try:
+            request = json.loads(stream.readline(4096))
+            size = int(request.get("size", 0))
+            if not 0 <= size <= MAX_FILE:
+                raise ValueError("too big")
+            body = stream.read(size)
+            kill_all()
+            answer = work(str(request["do"]), str(request.get("name", "")), body)
+            if b"\n" not in answer:
+                raise RuntimeError("the script stopped everything, or took too long")
+        except Exception as error:
+            why = f"{type(error).__name__}: {error}"[:300]
+            answer = json.dumps({"ok": False, "why": why, "size": 0}).encode() + b"\n"
+        stream.write(answer)
+
+
+def main():
+    door = socket.socket(socket.AF_UNIX)
+    door.bind(DOOR)
+    # Its folder lets in only the bot.
+    os.chmod(DOOR, 0o666)
+    door.listen(8)
+    while True:
+        talk, _ = door.accept()
+        try:
+            serve(talk)
+        except OSError as error:
+            # Whoever asked is gone.
+            print(f"workspace: {error}", flush=True)
+
+
+main()

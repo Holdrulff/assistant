@@ -246,6 +246,7 @@ impl<M: Model> Operator<M> {
             messages: &browsing.messages(&page, &now),
             tools: &browsing.offered(),
             may_call: true,
+            max_tokens: None,
         };
         let work = match browsing.has_account() {
             true => Work::Account,

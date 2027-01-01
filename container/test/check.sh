@@ -41,6 +41,12 @@ for cap in $(sed -n 's/^ *cap_add: \[\(.*\)\].*/\1/p' "$here/../../docker-compos
   caps+=(--cap-add "$cap")
 done
 
+sysctls=()
+while read -r sysctl; do
+  sysctls+=(--sysctl "$sysctl")
+done < <(sed -n 's/^ *- \(kernel\..*\)/\1/p' "$here/../../docker-compose.yml" | tr -d '\r')
+work=$(sed -n 's/^ *- \(\/work:.*\)/\1/p' "$here/../../docker-compose.yml" | tr -d '\r')
+
 # The bot itself, with a made-up number and no network. It is stopped at the end.
 docker run -d --name "$name-stop" --init --network none --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
@@ -54,7 +60,8 @@ site=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 
 # The test site has a private address, so this proxy lets port 80 of it through, and only that.
 # No swap: filling it took about as long as the page stays open, so the memory did not always run out.
-docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" \
+docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" -v "$here/job:/job:ro" \
+  --tmpfs "$work" "${sysctls[@]}" \
   --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
   --memory 1g --memory-swap 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
@@ -128,6 +135,140 @@ check "the bot survives a page that eats the memory" test "$(bot_pid)" = "$bot"
 check "the memory did run out" inside grep -q "^oom_kill [1-9]" /sys/fs/cgroup/memory.events
 check "works after it" shows http://site/page "written by javascript"
 
+# The workspace. Each script prints what it could do.
+job() { docker exec -i -u bot "$name" sh /job "$@"; }
+says() { grep -q "$1" <<<"$(job run)"; }
+check "a script runs as a user of its own" says "uid 10003" <<'PY'
+import os; print("uid", os.getuid())
+PY
+check "it makes a spreadsheet, a chart and a PDF" says "made 3" <<'PY'
+import os, subprocess, xlsxwriter, matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plot
+book = xlsxwriter.Workbook("sum.xlsx"); sheet = book.add_worksheet()
+sheet.write_column("A1", [900, 1200, 400]); sheet.write_formula("A4", "=SUM(A1:A3)"); book.close()
+plot.bar(["a", "b"], [1, 2]); plot.savefig("chart.png")
+subprocess.run(["typst", "compile", "-", "page.pdf"], input=b"= Title", check=True)
+print("made", sum(os.path.getsize(name) > 500 for name in ["sum.xlsx", "chart.png", "page.pdf"]))
+PY
+check "the results are shown" grep -q "^4 2500" <<<"$(job recalculate sum.xlsx </dev/null)"
+check "the formulas get their results" says "total 2500" <<'PY'
+import openpyxl; print("total", openpyxl.load_workbook("sum.xlsx", data_only=True).active["A4"].value)
+PY
+check "a file comes back" test "$(job get chart.png </dev/null | grep -ac PNG)" -ge 1
+check "a link to another file does not" not grep -q '"ok": true' <<<"$(echo 'import os; os.symlink("/etc/passwd", "x.txt")' | job run >/dev/null; job get x.txt </dev/null)"
+check "a script has no internet, nor our own programs" says "closed 4" <<PY
+import socket
+closed = 0
+for address in [("$site", 80), ("127.0.0.1", 4750), ("1.1.1.1", 53), ("$site", 81)]:
+    try: socket.create_connection(address, 2)
+    except OSError: closed += 1
+print("closed", closed)
+PY
+check "nor reads what is not its own" says "read 0" <<PY
+import glob
+count = 0
+for path in ["/data/assistant.db", "/proc/$bot/environ", "/home/browser/.agent-browser", "/run/browser/mcp.sock", "/root/x"] + glob.glob("/data/*"):
+    try: open(path, "rb").read(); count += 1
+    except OSError: pass
+for folder in ["/data", "/home/browser/.agent-browser", "/run/browser", "/root"]:
+    try: __import__("os").listdir(folder); count += 1
+    except OSError: pass
+print("read", count)
+PY
+check "nor has any of our keys" says "clean True" <<'PY'
+import os; print("clean", not any("made-up" in value or "KEY" in name for name, value in os.environ.items()))
+PY
+# Only /work and its own door. Devices such as /dev/null keep nothing.
+check "it can write only in /work" says "places \[\]" <<'PY'
+import os
+found = []
+for top, folders, _ in os.walk("/"):
+    folders[:] = [f for f in folders if os.path.join(top, f) not in ("/proc", "/sys", "/work", "/run/maker")]
+    if os.access(top, os.W_OK): found.append(top)
+print("places", found)
+PY
+check "a script without end is stopped" says '"late": true' <<'PY'
+while True: pass
+PY
+check "so is one that takes all the memory" says "no memory\|\"exit\": -" <<'PY'
+try: a = [bytearray(b"x" * 100_000_000) for _ in range(20)]
+except MemoryError: print("no memory")
+PY
+check "many that take it together do not stop the bot" says '"ok": true' <<'PY'
+import os, time
+for _ in range(6):
+    if os.fork() == 0: a = bytearray(b"x" * 400_000_000); time.sleep(20); os._exit(0)
+time.sleep(8)
+PY
+check "the bot is still the same" test "$(bot_pid)" = "$bot"
+check "starting programs without end is stopped" says "blocked" <<'PY'
+import os, time
+try:
+    while True:
+        if os.fork() == 0: time.sleep(60); os._exit(0)
+except OSError: print("blocked")
+PY
+check "filling the disk is stopped" says "full" <<'PY'
+try:
+    for n in range(50): open(f"big{n}", "wb").write(b"x" * 10_000_000)
+except OSError: print("full")
+PY
+job clear </dev/null >/dev/null
+echo 'import os, time
+if os.fork() == 0:
+    os.setsid(); time.sleep(100)' | job run >/dev/null
+check "nothing that it started stays" not inside pgrep -u maker sleep
+echo 'import os, signal; os.kill(-1, signal.SIGKILL)' | job run >/dev/null
+check "works after a script that kills all it can" says "alive" <<'PY'
+print("alive")
+PY
+check "a script cannot reach the door" says "closed True True" <<'PY'
+import os, socket
+blocked = []
+for act in [lambda: os.listdir("/run/maker"), lambda: socket.socket(socket.AF_UNIX).bind("/run/maker/door")]:
+    try: act(); blocked.append(False)
+    except OSError: blocked.append(True)
+print("closed", *blocked)
+PY
+# Whoever started it never gets to stop it, so something else has to.
+echo 'import os, signal, time
+open("left.txt", "w").write("x")
+if os.fork() == 0:
+    os.setsid(); time.sleep(300)
+os.kill(os.getppid(), signal.SIGSTOP); time.sleep(300)' | job run >/dev/null
+check "works after a script that pauses its parent" says "alive" <<'PY'
+print("alive")
+PY
+left() { inside sh -c 'grep -ls "^Uid:.10003" /proc/[0-9]*/task/*/status' | wc -l; }
+check "and nothing of it stays" test "$(left)" = 0
+# Its first thread ends, so it looks dead, and its name is not text.
+echo 'import ctypes, os, threading, time
+c = ctypes.CDLL(None); parent = os.getppid()
+def stay():
+    time.sleep(0.5); os.kill(parent, 9); time.sleep(300)
+c.prctl(15, b"\xff\xfe", 0, 0, 0)
+threading.Thread(target=stay).start()
+c.syscall(60, 0)' | job run >/dev/null
+check "works after a script that looks dead" says "alive" <<'PY'
+print("alive")
+PY
+check "and nothing of that one stays" test "$(left)" = 0
+echo 'import os, time
+while True:
+    if os.fork(): os._exit(0)
+    os.setsid()' | job run >/dev/null
+check "nor of one that runs from process to process" test "$(left)" = 0
+echo 'import os
+os.makedirs("locked/in"); open("locked/in/f", "w").close(); os.chmod("locked/in", 0); os.chmod("locked", 0); os.chmod(".", 0)' | job run >/dev/null
+check "a locked folder is cleared too" grep -q '"ok": true.*"files": \[\]' <<<"$(job clear </dev/null)"
+check "it cannot leave memory taken for after it" says "left 0" <<'PY'
+import ctypes
+c = ctypes.CDLL(None); made = [c.shmget(0, 1 << 20, 0o1600), c.msgget(0, 0o1600), c.semget(0, 1, 0o1600)]
+print("left", sum(number >= 0 for number in made))
+PY
+check "and its folder is empty after clearing" grep -q '"files": \[\]' <<<"$(job clear </dev/null)"
+
 inside pkill -x smokescreen 2>/dev/null || as proxy pkill -x smokescreen
 check "without the proxy the browser is offline, not free" not shows http://site/page "written by"
 
@@ -135,6 +276,9 @@ check "without the proxy the browser is offline, not free" not shows http://site
 docker restart -t 1 "$name" >/dev/null
 sleep 3
 check "the browser works after a restart" shows http://site/page "written by javascript"
+check "the workspace too" says "alive" <<'PY'
+print("alive")
+PY
 check "and still cannot go online without the proxy" not as browser socat -T 2 - "TCP:$site:80,connect-timeout=3"
 
 docker stop "$name-stop" >/dev/null
