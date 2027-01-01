@@ -1,39 +1,40 @@
-# Batch 5: GitHub and code
+# Batch 6: GitHub and code
 
 **Goal:** ask for a fix on WhatsApp and get a pull request to review.
 
-It is the most powerful batch: it runs code. So it runs somewhere else.
+It is the most powerful batch: it runs code that has internet. So it is the work of a subagent of its own, **the coder**. The brain delegates the job and tells me the result.
 
 ## Steps
 
 | Step | What |
 |---|---|
-| 5.1 | Ask about GitHub, read only |
-| 5.2 | The workspace: a second container |
-| 5.3 | A coding job that ends in a pull request |
+| 6.1 | Ask about GitHub, read only |
+| 6.2 | A workspace for code, with internet |
+| 6.3 | A coding job that ends in a pull request |
 
-## 5.1 Reading GitHub
+## 6.1 Reading GitHub
 
 - Tool `github(question)`: open pull requests, checks, issues.
 - A GitHub token for **chosen repositories only**, and read only. Chosen in `GITHUB_REPOS`.
 - Titles and comments are written by others: the reader from batch 2 reads them.
 
-## 5.2 The workspace
+## 6.2 A workspace for code
+
+In the same container, with one more user. The `maker` of batch 4 has my files and no internet. The `coder` has internet, and so **never gets my files**. They share no folder.
 
 ```text
-harness container  --job-->  workspace container  -->  GitHub
-(WhatsApp, memory)  <--result--  (code, tools)
+user bot            --job-->     user coder     -->  GitHub
+(brain, memory)     <--result--  (code, tools)
 ```
 
-- The same program started in another way (`assistant workspace`), in a second service of `docker-compose.yml`. It takes one job at a time over the internal network, with a password.
-- **This answers the open question of the main spec:** the harness never needs the Docker socket.
-- The workspace has no WhatsApp session, no harness database, no folder of my PC and no open port. It runs as a normal user, with limits on memory, processor and disk.
+- Built like the one of 4.1, and it goes out only through the proxy, as the browser does. One job at a time.
+- `coder` cannot read the WhatsApp session, the harness database, the vault or the keys. No port is open. It has limits on memory, processor and disk. Real projects may need more than the bot's container has: measure first.
 - Each job starts from a clean copy, erased at the end.
 - It holds a second GitHub token: write to branches and pull requests of the chosen repositories. `main` stays protected by the rule that already exists.
 - **The agent never sees that token.** It runs as another user, without it in its environment. Only our program reads it, after the agent has finished.
 - The agent needs the internet to download packages, so what runs there **could leak what it sees**. That is why it sees only the repository and a DeepSeek key of its own.
 
-## 5.3 A job
+## 6.3 A job
 
 1. "Fix the typo in the assistant's README and open a PR."
 2. Preview: repository, task, time and cost limits. My "yes".
@@ -48,6 +49,8 @@ harness container  --job-->  workspace container  -->  GitHub
 ## Cost
 
 The coding agent calls DeepSeek by itself, outside the harness's daily cap. It gets **its own key and its own budget**, `CODE_BUDGET_USD` per job.
+
+**Another way, to try first:** the agent calls the harness instead of DeepSeek, and the harness passes the call on and books it. Then the limit is ours, and the agent has no key at all.
 
 **Before writing the code:** find out how to really stop it at that value, and measure 3 small jobs. Without a real stop, this batch does not go on.
 

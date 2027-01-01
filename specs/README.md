@@ -7,12 +7,15 @@ What comes after memory. Each batch has its own spec, and nothing is built befor
 | [1. Act at the right time](batch-1-schedule.md) | Reminders, messages for later, Instinct without the command, morning summary | None | - |
 | [2. Internet](batch-2-internet.md) | Current answers with sources, reading a link I send | None: DeepSeek does it | - |
 | [3. Voice, photos and files](batch-3-media.md) | It hears, sees, reads PDFs and sends documents | None: DeepSeek does it | Safety rules of 2 |
-| [4. Calendar and email](batch-4-google.md) | "What do I have today?", new events, email drafts | Google Cloud project | The "yes" of 1, the reader of 2 |
-| [5. GitHub and code](batch-5-code.md) | It fixes something and opens a pull request | GitHub token, second container | The "yes" of 1 |
-| [6. Instagram](batch-6-instagram.md) | Not defined yet | Meta app, professional account | A purpose |
-| [7. A browser](batch-7-browser.md) | It reads pages DeepSeek cannot open, acts on sites and signs in to my accounts | None | The reader of 2, the "yes" of 1 |
+| [4. A workspace](batch-4-workspace.md) | It makes spreadsheets, charts and small programs, and sends me the file | None | Files of 3 |
+| [5. Calendar and email](batch-5-google.md) | "What do I have today?", new events, email drafts | Google Cloud project | The "yes" of 1, the reader of 2 |
+| [6. GitHub and code](batch-6-code.md) | It fixes something and opens a pull request | GitHub token | The "yes" of 1, the workspace of 4 |
+| [7. Instagram](batch-7-instagram.md) | Not defined yet | Meta app, professional account | A purpose |
+| [8. A browser](batch-8-browser.md) | It reads pages DeepSeek cannot open, acts on sites and signs in to my accounts | None | The reader of 2, the "yes" of 1 |
 
-**Why this order:** batch 1 builds the "yes" that everything with an outside effect needs. Batch 2 builds the safe way of reading what strangers wrote. The later ones reuse both. The most private data and the most powerful tools come last.
+Batches 1, 2 and 8 are done. The browser was batch 7 until 1 January 2027, when the workspace became batch 4: older pull requests use the old numbers.
+
+**Why this order:** batch 1 builds the "yes" that everything with an outside effect needs. Batch 2 builds the safe way of reading what strangers wrote. Batch 3 brings files in and out, and batch 4 works on them. The later ones reuse both. The most private data and the most powerful tools come last.
 
 ## Rules for every batch
 
@@ -21,8 +24,10 @@ What comes after memory. Each batch has its own spec, and nothing is built befor
 3. **After reading them, no memory changes.** For the rest of that message the model cannot use `remember` or `forget_fact`.
 4. **New tools are only mine**, unless the spec says otherwise. The harness decides who gets which tool, and checks again when the tool runs.
 5. **Every cost is booked** before the call, inside the same daily budget.
-6. **Files are not kept.** They are erased after use, and never go into the logs.
-7. **Tests first, all with fakes.** Then a check on the real model, with the cost shown to me before turning it on.
+6. **Files are not kept.** They are erased after use, and never go into the logs. The only exception is the folder of a job (4.4).
+7. **One agent, one responsibility.** The brain talks to me on WhatsApp and delegates. Each subagent does one kind of work, sees only its task, answers only to the brain, and never talks to another: the reader (2), the maker (4), the coder (6) and the browser's operator (8).
+8. **One container.** What needs walls gets its own user inside it, not a container of its own.
+9. **Tests first, all with fakes.** Then a check on the real model, with the cost shown to me before turning it on.
 
 ## What was tried on the real API (31 December 2026)
 

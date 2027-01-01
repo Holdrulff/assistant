@@ -4,7 +4,7 @@ Replaces [v0.1](PERSONAL_HARNESS_SPEC.v0.1.md) (Python, Cloud API, tunnel).
 
 ## 1. Goal
 
-A personal assistant I talk to over WhatsApp, with persistent memory and, later, tools: internet, documents, GitHub and writing code in a workspace of its own.
+A personal assistant I talk to over WhatsApp, with persistent memory and, later, tools: internet, documents, GitHub and making files and writing code in a workspace of its own.
 
 - It talks to me and to the contacts saved on its phone. It uses **my other number**; I write from my main one, and only I can give it commands, except `/instinct`, which I can open to numbers I trust.
 - It does not read my personal conversations. The main number is never linked to the harness.
@@ -13,16 +13,19 @@ A personal assistant I talk to over WhatsApp, with persistent memory and, later,
 ## 2. Architecture
 
 ```text
-Me (main number) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
-                                     |      |
-                                  SQLite  Tools
-                                            |
-                                    Workspace (container)
+Me (main number) <-> WhatsApp <-> Brain <-> SQLite
+                                    |
+                                    |  delegates, gets a report
+              +----------+----------+----------+
+            Reader    Operator    Maker      Coder
+           internet   browser     files      GitHub
 ```
 
 - **Channel:** receives and sends messages. Terminal in stage 1, WhatsApp in stage 2. It is the only part that knows about WhatsApp.
-- **Harness:** builds the context, calls the model, runs allowed tools and saves everything.
-- **Workspace:** a separate container with its own folder. The agent cannot reach the rest of the PC.
+- **Brain:** the agent I talk to. It has the conversation and the memory, and runs small tools such as reminders. Bigger work it delegates.
+- **Subagents:** one responsibility each. They see only their task, have no memory or history, answer only to the brain, and do not talk to each other. The maker and the coder do not exist yet (batches 4 and 6).
+- **Harness:** the Rust program around all of them. It builds each context, calls the model, runs allowed tools, books the cost and saves everything.
+- **One container.** What runs code or opens pages does it as a Linux user of its own, which cannot read the bot's files or the rest of the PC.
 
 ## 3. Decisions
 
@@ -37,7 +40,7 @@ Me (main number) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
 | Database | SQLite | One user, one process |
 | Who writes | Claude writes and explains each part | Learn Rust by reading |
 | Runtime | Docker (Linux) | The library does not guarantee Windows support |
-| Coding | OpenCode inside the workspace | It already exists; do not build a coding agent from scratch |
+| Coding on GitHub | OpenCode inside its workspace | It already exists; do not build a coding agent from scratch |
 
 Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's approval) and WhatsApp's official agent (not available on my account; look again if it shows up).
 
@@ -102,7 +105,7 @@ What comes next is split into batches, each with its own spec: [specs/README.md]
 
 ## 8. Out of scope
 
-Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple owners, multiple agents and reading my personal conversations.
+Dashboard, frontend, Kubernetes, Redis, PostgreSQL, vector database, multiple owners, agents that talk to each other and reading my personal conversations.
 
 **My father-in-law's ERP:** a future, separate project. There the AI talks to customers, so it must use WhatsApp's official API, with the company's number and without this agent's tools (GitHub, workspace, open internet). The ideas and maybe the core can be reused; do not generalize anything now because of it.
 

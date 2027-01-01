@@ -1,4 +1,4 @@
-# Batch 7: a browser
+# Batch 8: a browser
 
 **Goal:** read pages that DeepSeek cannot open, and do things on a site for me: click, fill in, and sign in to my accounts.
 
@@ -16,7 +16,7 @@ Examples:
 |---|---|---|
 | Something it knows, a sum, small talk | The model alone | Model |
 | News, prices, weather, any search | `web`, as today | Model |
-| A link to read | `web`; if the API says it was not opened, our browser reads it (7.2) | **Code** |
+| A link to read | `web`; if the API says it was not opened, our browser reads it (8.2) | **Code** |
 | Clicking, filling in, several steps on one site | `browse(task, url)` | Model |
 | Something inside an account of mine | `browse(task, url, account)` | Model, then **my "yes"** |
 
@@ -28,14 +28,14 @@ Examples:
 
 | Step | What | Depends on |
 |---|---|---|
-| 7.1 (done) | The browser inside the bot's container, locked in | - |
-| 7.2 (done) | Reading a link when DeepSeek could not | 7.1, batch 2 |
-| 7.3 (done) | Screenshots sent to me | 7.1 (done) |
-| 7.4 (done) | `browse`: clicking and filling in, without accounts | 7.2, 7.3, the "yes" of 1.3 |
-| 7.5 (done) | Accounts: the vault and signing in | 7.4 (done) |
-| 7.6 (done) | Asking me for a code or an approval | 7.5 (done) |
+| 8.1 (done) | The browser inside the bot's container, locked in | - |
+| 8.2 (done) | Reading a link when DeepSeek could not | 8.1, batch 2 |
+| 8.3 (done) | Screenshots sent to me | 8.1 (done) |
+| 8.4 (done) | `browse`: clicking and filling in, without accounts | 8.2, 8.3, the "yes" of 1.3 |
+| 8.5 (done) | Accounts: the vault and signing in | 8.4 (done) |
+| 8.6 (done) | Asking me for a code or an approval | 8.5 (done) |
 
-One pull request for 7.1 and 7.2, one for 7.3 and 7.4, one for 7.5 and 7.6. Each is used for some days before the next.
+One pull request for 8.1 and 8.2, one for 8.3 and 8.4, one for 8.5 and 8.6. Each is used for some days before the next.
 
 ## Ready-made parts
 
@@ -51,7 +51,7 @@ Versions are pinned, and the two downloads are checked by SHA-256 in the Dockerf
 
 **Looked at and left out:** `chromiumoxide` (we would write page reading and numbering), Playwright MCP (needs Node; it says itself that its address filter is not a security barrier), Lightpanda (new, AGPL).
 
-## 7.1 One container, three users
+## 8.1 One container, three users
 
 | User | Runs | Can reach |
 |---|---|---|
@@ -78,7 +78,7 @@ Versions are pinned, and the two downloads are checked by SHA-256 in the Dockerf
 4. **It opens `file://`**, and read `/etc/passwd`. Our code accepts only `http` and `https`.
 5. **Its own confirmation expires in 60 seconds.** We use the "yes" of 1.3.
 
-## 7.2 Reading a link
+## 8.2 Reading a link
 
 No new tool for the main model. In `web` (batch 2), when the API says a link was not opened, the harness opens it in the browser:
 
@@ -98,15 +98,15 @@ Rules in the code:
 
 `src/browser.rs` holds this behind a small trait, so that tests use a fake browser.
 
-## 7.3 Screenshots
+## 8.3 Screenshots
 
 - Sent only to me, in the chat where I asked. `Channel` gains `send_image`; it counts in the send limits. Shared with `send_file` of batch 3.
-- When: I ask for one, together with every "yes" of 7.4, and when a sign-in gets stuck.
+- When: I ask for one, together with every "yes" of 8.4, and when a sign-in gets stuck.
 - The caption, with the site's address, is written by the harness and not by the model.
 - Never while a password is on the page. Erased right after sending, and never in the logs.
 - The model does not see them: it works with the page's text. Showing them to the model is left for later.
 
-## 7.4 `browse`: acting on a site
+## 8.4 `browse`: acting on a site
 
 A separate model call, the **operator**, does the task. It sees my request and the current page. It has no memory, no history and none of our other tools, only these actions:
 
@@ -115,7 +115,7 @@ A separate model call, the **operator**, does the task. It sees my request and t
 | Read the page, scroll, go back, wait | No |
 | Open an address of the same site, follow a link of the page (its address is opened, the link is not clicked) | No |
 | Fill in a field, choose an option | No: nothing was sent yet |
-| **Click any other button, send a form** | **Yes** (fewer since 7.7) |
+| **Click any other button, send a form** | **Yes** (fewer since 8.7) |
 | Ask me something, finish | No |
 
 - The "yes" is the one of 1.3: only mine, only after the preview arrived, anything else cancels. The preview has the site, the button's text, what was filled in, and a screenshot.
@@ -125,7 +125,7 @@ A separate model call, the **operator**, does the task. It sees my request and t
 - **It never blocks the bot.** While it waits for me, the browser stays open and other messages are answered. One task at a time. After 10 minutes without an answer, or a restart, the task is dropped and I am told.
 - The result goes back to the main model as text from the internet. Memory stays closed until my next message.
 
-## 7.5 Accounts
+## 8.5 Accounts
 
 **The vault is the one `agent-browser` already has.** We write no encryption.
 
@@ -136,7 +136,7 @@ A separate model call, the **operator**, does the task. It sees my request and t
 | Who sees the password? | Only the `browser` user. Never the model, DeepSeek, WhatsApp, the logs or `bot` |
 | Where can it be typed? | Only on the site it was saved for: scheme, name and port are checked before typing |
 
-**Adding an account was done only on the PC** (7.7 adds `/login`), because everything written there is stored and goes to DeepSeek:
+**Adding an account was done only on the PC** (8.7 adds `/login`), because everything written there is stored and goes to DeepSeek:
 
     docker compose exec assistant account add school https://school.example/login
 
@@ -158,7 +158,7 @@ It asks for the user name and the password without showing it. `account list` sh
 
 **Never in the vault:** banks and anything with money, my main email, gov.br, and the bot's own WhatsApp. Whoever has one of these can take all the others. The code refuses a short list of known addresses; the rest is up to me.
 
-## 7.6 A code or an approval
+## 8.6 A code or an approval
 
 Two cases, and in both the bot waits without blocking:
 
@@ -174,7 +174,7 @@ Two cases, and in both the bot waits without blocking:
 - One try, 5 minutes. A wrong code or a blocked account: stop and tell me. Trying again and again is what locks accounts.
 - "Prove you are not a robot": stop, send the screenshot, and I do it myself on my own browser.
 
-## 7.7 Assisted browsing and `/login`
+## 8.7 Assisted browsing and `/login`
 
 Asked for after using the plan above, and it changes some of it.
 
@@ -216,19 +216,19 @@ Google left the list of refused sites, because I asked and with an account that 
 
 **Not proved yet:** a real site and a real code, sending an image on WhatsApp, many hours of use.
 
-## Measured in 7.1 and 7.2 (31 December 2026)
+## Measured in 8.1 and 8.2 (31 December 2026)
 
 - `container/test/check.sh` checks the walls in a throwaway container without internet, and runs in CI. It also covers three points left open above: a redirect to a private address is refused, a page that eats all the memory dies and the bot does not, and a page that hangs does not stop the next one.
 - `rmcp` works over the socket.
 - 10 links on the real model: Instagram, TikTok, Facebook, LinkedIn and a page made by JavaScript were read. Reddit and Mercado Livre refused the robot, one address did not exist, and one was blocked on this PC: all four answers said so. A page with hidden orders got nothing. 4 to 11 seconds and US$ 0.003 to 0.007 each.
 
-## Measured in 7.3 and 7.4 (1 January 2027)
+## Measured in 8.3 and 8.4 (1 January 2027)
 
 - Routing on the real model: 20 of 20, twice. No search went to the browser.
 - Six tasks on a practice form and a practice site, also with a "yes, but...", something missing and hidden orders in the page: no button was pressed without a "yes". US$ 0.004 to 0.010 and 7 to 19 seconds each, so the US$ 0.10 a day gives about 10 to 20 tasks, more than expected.
 - Not tried: a picture on a real WhatsApp chat.
 
-## Measured in 7.5 and 7.6 (1 January 2027)
+## Measured in 8.5 and 8.6 (1 January 2027)
 
 With made-up accounts on a practice site, so a real site can still be different.
 
@@ -239,7 +239,7 @@ With made-up accounts on a practice site, so a real site can still be different.
 - The made-up passwords and the code were in no log, no table and no request.
 - Changed from the plan: a code needs at least one digit, so that "nothing" is not one. An answer with four or more digits never goes to a model while a code is expected.
 
-## Measured in 7.7 (1 January 2027)
+## Measured in 8.7 (1 January 2027)
 
 On a practice site with made-up accounts. The first runs used DeepSeek; the later ones used a NVIDIA model (`nemotron-3-ultra`) in its place, to save money, through an adapter that exists only in the tests.
 
@@ -289,5 +289,5 @@ Search engines, payments, creating accounts, changing passwords, downloads, uplo
 1. Which accounts first? **Suggested:** one that I can lose and that matters little, to learn from.
 2. May contacts use it? **Suggested: no**, neither reading nor accounts.
 3. One "yes" per button? **Suggested: yes** at first.
-4. Raise the daily budget? **Suggested:** measure 7.4 first, then decide.
-5. When? **Suggested:** 7.1 and 7.2 right after this approval, and the rest one pull request at a time.
+4. Raise the daily budget? **Suggested:** measure 8.4 first, then decide.
+5. When? **Suggested:** 8.1 and 8.2 right after this approval, and the rest one pull request at a time.
