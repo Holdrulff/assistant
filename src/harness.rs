@@ -1149,6 +1149,8 @@ pub(crate) mod tests {
         pub no_vault: bool,
         /// The site says that the password is wrong.
         pub refuses: Rc<Cell<bool>>,
+        /// The vault does not erase a password.
+        pub stuck: Rc<Cell<bool>>,
         /// How long each action takes.
         pub slow: Duration,
     }
@@ -1195,6 +1197,9 @@ pub(crate) mod tests {
             self.acts
                 .borrow_mut()
                 .push(format!("Forget({})", account.name));
+            if self.stuck.get() {
+                bail!("the vault did not answer");
+            }
             Ok(())
         }
 

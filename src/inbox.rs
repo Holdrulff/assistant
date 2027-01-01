@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::contacts::Person;
@@ -173,8 +173,11 @@ impl Inbox {
         let sql = "UPDATE inbox SET text = '', quote = '', state = ?2 WHERE id = ?1";
         self.db.execute(sql, [id, State::Completed.name()])?;
         // The old text is also in the log of changes, until this empties it.
-        self.db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // When someone else is reading, it answers "busy" instead of failing.
+        let busy: bool = self
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        ensure!(!busy, "a secret is still in the log of the database");
         Ok(())
     }
 
@@ -248,6 +251,19 @@ pub(crate) mod tests {
         };
         assert!(written());
         inbox.erase("a").unwrap();
+        assert!(!written());
+
+        // Someone reading keeps the old text in the file, and that is not hidden.
+        secret.id = "e".into();
+        inbox.add(&secret).unwrap();
+        let reader = Connection::open(&file.0).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count = "SELECT count(*) FROM inbox";
+        reader.query_row(count, [], |_| Ok(())).unwrap();
+        inbox.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(inbox.erase("e").is_err());
+        drop(reader);
+        inbox.erase("e").unwrap();
         assert!(!written());
 
         // What was quoted goes too, also with /forget.

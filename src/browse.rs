@@ -544,7 +544,10 @@ impl Browsing {
             again: true,
         };
         let signed_in = self.session.first_sign_in(&account, user, password).await;
-        signed_in.context(SIGN_IN_FAILED)?;
+        if let Err(error) = signed_in {
+            let note = self.drop_password(&account).await;
+            return Err(error.context(format!("{SIGN_IN_FAILED}{note}")));
+        }
         self.waiting = Waiting::Nothing;
         self.log.push(format!(
             "The program signed in to the person's account on {}",
@@ -559,15 +562,29 @@ impl Browsing {
         Ok(())
     }
 
+    /// A refused password is not kept. Returns what to tell the owner if it may still be.
+    async fn drop_password(&self, account: &Account) -> String {
+        let Err(error) = self.session.forget(account).await else {
+            return String::new();
+        };
+        eprintln!("a refused password may still be saved: {error:#}");
+        format!(
+            "\n\n⚠️ I could not erase that password from the vault. On the PC, run: docker compose \
+             exec assistant account remove {}\n",
+            account.name
+        )
+    }
+
     /// The page says that the user name or the password is wrong.
     async fn rejected(&mut self, page: &Page) -> Result<()> {
         let account = self.account.clone().context("no account")?;
-        if self.new_password {
-            self.session.forget(&account).await?;
-        }
+        let note = match self.new_password {
+            true => self.drop_password(&account).await,
+            false => String::new(),
+        };
         self.preview = format!(
             "🔑 *{}* says that the user name or the password is wrong. I do not try again by \
-             myself. To use another one, send: /login user password",
+             myself. To use another one, send: /login user password{note}",
             site(&page.url)
         );
         self.signing_in = false;
@@ -1222,6 +1239,23 @@ mod tests {
         site.says("say hi to Ana").await;
         assert!(site.says("cancela").await.contains("Not sent to Ana"));
         assert_eq!(site.state(), State::Login);
+    }
+
+    #[tokio::test]
+    async fn a_refused_password_that_stays_saved_is_told() {
+        for (refuses, stuck) in [(true, true), (false, true), (true, false), (false, false)] {
+            let browser = FakeBrowser::default();
+            browser.refuses.set(refuses);
+            browser.stuck.set(stuck);
+            let (mut site, _) = at_login(browser).await;
+            if !refuses {
+                site.then("rejected", json!({}));
+            }
+            let told = site.says(&format!("/login joe {PASSWORD}")).await;
+            assert_eq!(told.contains("account remove school"), stuck, "{told}");
+            assert!(told.contains("/login user password"), "{told}");
+            assert_eq!((site.did("Forget"), site.state()), (1, State::Login));
+        }
     }
 
     #[tokio::test]
