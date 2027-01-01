@@ -2,7 +2,7 @@
 
 **Goal:** ask for a fix on WhatsApp and get a pull request to review.
 
-It is the most powerful batch: it runs code. So it runs somewhere else.
+It is the most powerful batch: it runs code that has internet. So it is the work of a subagent of its own, **the coder**. The brain delegates the job and tells me the result.
 
 ## Steps
 
@@ -20,15 +20,15 @@ It is the most powerful batch: it runs code. So it runs somewhere else.
 
 ## 6.2 A workspace for code
 
-The one of batch 4 has my files and no internet. This one has internet, and so **never gets my files**. They are two services, and share no folder.
+In the same container, with one more user. The `maker` of batch 4 has my files and no internet. The `coder` has internet, and so **never gets my files**. They share no folder.
 
 ```text
-harness container  --job-->  code container  -->  GitHub
-(WhatsApp, memory)  <--result--  (code, tools)
+user bot            --job-->     user coder     -->  GitHub
+(brain, memory)     <--result--  (code, tools)
 ```
 
-- Built like the one of 4.1: the same program started in another way, in a service of its own, one job at a time. It talks to the harness through a socket too.
-- The workspace has no WhatsApp session, no harness database, no folder of my PC and no open port. It runs as a normal user, with limits on memory, processor and disk.
+- Built like the one of 4.1, and it goes out only through the proxy, as the browser does. One job at a time.
+- `coder` cannot read the WhatsApp session, the harness database, the vault or the keys. No port is open. It has limits on memory, processor and disk. Real projects may need more than the bot's container has: measure first.
 - Each job starts from a clean copy, erased at the end.
 - It holds a second GitHub token: write to branches and pull requests of the chosen repositories. `main` stays protected by the rule that already exists.
 - **The agent never sees that token.** It runs as another user, without it in its environment. Only our program reads it, after the agent has finished.
