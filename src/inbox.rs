@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::contacts::Person;
@@ -12,9 +12,11 @@ pub struct Incoming {
     pub person: Person,
     pub chat: String,
     pub text: String,
+    /// The message they answered with this one. May be someone else's words.
+    pub quote: String,
 }
 
-const COLUMNS: &str = "id, person, name, chat, text";
+const COLUMNS: &str = "id, person, name, chat, text, quote";
 
 fn incoming(row: &Row) -> rusqlite::Result<Incoming> {
     Ok(Incoming {
@@ -22,6 +24,7 @@ fn incoming(row: &Row) -> rusqlite::Result<Incoming> {
         person: Person::from_columns(row.get(1)?, row.get(2)?),
         chat: row.get(3)?,
         text: row.get(4)?,
+        quote: row.get(5)?,
     })
 }
 
@@ -76,14 +79,15 @@ impl Inbox {
         // Before contacts could write, every message was the owner's.
         add_column(&db, "inbox", "person", "TEXT NOT NULL DEFAULT 'owner'")?;
         add_column(&db, "inbox", "name", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&db, "inbox", "quote", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self { db })
     }
 
     /// Stores a new message. A repeated id changes nothing.
     pub fn add(&self, message: &Incoming) -> Result<()> {
         self.db.execute(
-            "INSERT INTO inbox (id, person, name, chat, text, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO inbox (id, person, name, chat, text, quote, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (id) DO NOTHING",
             params![
                 message.id,
@@ -91,6 +95,7 @@ impl Inbox {
                 message.person.name(),
                 message.chat,
                 message.text,
+                message.quote,
                 State::Pending.name(),
             ],
         )?;
@@ -156,7 +161,7 @@ impl Inbox {
 
     /// Erases the text of one person's handled messages. The ids stay, to spot repeats.
     pub fn forget(&self, person: &Person) -> Result<()> {
-        let sql = "UPDATE inbox SET text = '' WHERE person = ?1 AND state IN (?2, ?3)";
+        let sql = "UPDATE inbox SET text = '', quote = '' WHERE person = ?1 AND state IN (?2, ?3)";
         let handled = [State::Completed.name(), State::Failed.name()];
         self.db
             .execute(sql, [person.key(), handled[0], handled[1]])?;
@@ -165,11 +170,14 @@ impl Inbox {
 
     /// Erases a message that must not be kept, before it is used. It is not handled again.
     pub fn erase(&self, id: &str) -> Result<()> {
-        let sql = "UPDATE inbox SET text = '', state = ?2 WHERE id = ?1";
+        let sql = "UPDATE inbox SET text = '', quote = '', state = ?2 WHERE id = ?1";
         self.db.execute(sql, [id, State::Completed.name()])?;
         // The old text is also in the log of changes, until this empties it.
-        self.db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        // When someone else is reading, it answers "busy" instead of failing.
+        let busy: bool = self
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        ensure!(!busy, "a secret is still in the log of the database");
         Ok(())
     }
 
@@ -224,6 +232,7 @@ pub(crate) mod tests {
             person,
             chat: "chat".into(),
             text: format!("text {id}"),
+            quote: String::new(),
         }
     }
 
@@ -243,6 +252,35 @@ pub(crate) mod tests {
         assert!(written());
         inbox.erase("a").unwrap();
         assert!(!written());
+
+        // Someone reading keeps the old text in the file, and that is not hidden.
+        secret.id = "e".into();
+        inbox.add(&secret).unwrap();
+        let reader = Connection::open(&file.0).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count = "SELECT count(*) FROM inbox";
+        reader.query_row(count, [], |_| Ok(())).unwrap();
+        inbox.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(inbox.erase("e").is_err());
+        drop(reader);
+        inbox.erase("e").unwrap();
+        assert!(!written());
+
+        // What was quoted goes too, also with /forget.
+        for (id, how) in [("c", "erase"), ("d", "forget")] {
+            let mut quoting = message(id);
+            quoting.quote = "walrus".repeat(50);
+            inbox.add(&quoting).unwrap();
+            if how == "erase" {
+                inbox.erase(id).unwrap();
+            } else {
+                inbox.set_state(id, State::Completed).unwrap();
+                inbox.forget(&Person::Owner).unwrap();
+            }
+            let sql = "SELECT quote FROM inbox WHERE id = ?1";
+            let left: String = inbox.db.query_row(sql, [id], |row| row.get(0)).unwrap();
+            assert_eq!(left, "", "{how}");
+        }
     }
 
     #[test]

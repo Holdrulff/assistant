@@ -15,11 +15,12 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, EventKind};
 use whatsapp_rust::wacore::types::message::MessageSource;
+use whatsapp_rust::waproto::whatsapp::Message;
 use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePolicy, WAPatchName};
 
 use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
 use crate::desk::Report;
-use crate::harness::Harness;
+use crate::harness::{Harness, has_secret};
 use crate::inbox::{Inbox, Incoming};
 use crate::instinct;
 use crate::llm::Model;
@@ -372,6 +373,8 @@ fn identify(phone: &str, owner: &Owner, contacts: &Contacts) -> Result<Option<Pe
     contacts.find(phone)
 }
 
+const MAX_QUOTE: usize = 2_000;
+
 /// Decides whether a known person's message enters the inbox.
 fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
     let source = &item.info.source;
@@ -393,20 +396,45 @@ fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
         person,
         chat: source.chat.to_non_ad_string(),
         text,
+        quote: quoted(&item.message).unwrap_or_default(),
     })
+}
+
+/// The message that this one answers, when a model may read it.
+fn quoted(message: &Message) -> Option<String> {
+    let answer = message
+        .get_base_message()
+        .extended_text_message
+        .as_option()?;
+    let quoted = answer
+        .context_info
+        .as_option()?
+        .quoted_message
+        .as_option()?;
+    let quoted = quoted.get_base_message();
+    let text = quoted.text_content().or_else(|| quoted.get_caption());
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        return Some("[something without text, such as a picture]".into());
+    };
+    if has_secret(text) {
+        return None;
+    }
+    Some(text.chars().take(MAX_QUOTE).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, build_quote_context};
     use whatsapp_rust::wacore::types::events::{
         ClientOutdated, ConnectFailure, ConnectFailureReason, ContactRemoved, ContactUpdate,
         LoggedOut, ReachoutTimelock, ReachoutTimelockUpdate, ServerAck, StreamReplaced,
         TempBanReason, TemporaryBan,
     };
     use whatsapp_rust::wacore::types::message::MessageInfo;
-    use whatsapp_rust::waproto::whatsapp::Message;
+    use whatsapp_rust::waproto::protobuf::MessageField;
+    use whatsapp_rust::waproto::whatsapp::message::ImageMessage;
 
     use super::*;
     use crate::contacts::tests::contact;
@@ -549,6 +577,36 @@ mod tests {
         assert_eq!(inbox.count(), 2 * MAX_PER_CONTACT + 5);
     }
 
+    /// What is kept of the message that the owner answers.
+    fn quote_of(quoted: Message) -> String {
+        let context = build_quote_context("x", "1@s.whatsapp.net", &quoted);
+        let message = Message::text_with_context("translate this", context);
+        let source = direct(Jid::pn_device(OWNER, 7));
+        let received = receive(source, message).unwrap();
+        assert_eq!(received.text, "translate this");
+        received.quote
+    }
+
+    #[test]
+    fn keeps_what_the_message_answers_but_no_secret() {
+        assert_eq!(quote_of(Message::text("Good morning")), "Good morning");
+        assert_eq!(quote_of(Message::text("a".repeat(9_000))).len(), MAX_QUOTE);
+        let mut picture = Message::default();
+        picture.image_message = MessageField::some(ImageMessage::default());
+        assert!(quote_of(picture).contains("without text"));
+        // Our own instructions have no password, only its place.
+        let ours = "To sign in, send:\n\n/login user password\n\nThen erase it.";
+        assert_eq!(quote_of(Message::text(ours)), ours);
+        for secret in [
+            "/login joe walrus",
+            "here: /Login user walrus",
+            "/login user password1",
+            "482 913",
+        ] {
+            assert_eq!(quote_of(Message::text(secret)), "", "{secret}");
+        }
+    }
+
     fn receive_text(source: MessageSource) -> Option<Incoming> {
         receive(source, Message::text("hi"))
     }
@@ -560,6 +618,7 @@ mod tests {
             person: Person::Owner,
             chat: format!("{OWNER}@s.whatsapp.net"),
             text: "hi".into(),
+            quote: String::new(),
         };
         assert_eq!(
             receive_text(direct(Jid::pn_device(OWNER, 7))),

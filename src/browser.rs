@@ -57,8 +57,8 @@ pub trait Session {
     /// Opens the account with the session that was kept, or with the password. Returns whether
     /// the password was needed.
     async fn sign_in(&self, account: &Account) -> Result<bool>;
-    /// Saves the password in the vault and signs in on the page that is open. If the site refuses
-    /// it, it is not kept.
+    /// Saves the password in the vault and signs in on the page that is open. If this
+    /// fails, the password may be saved: see `forget`.
     async fn first_sign_in(&self, account: &Account, user: &str, password: &str) -> Result<()>;
     /// Erases the password.
     async fn forget(&self, account: &Account) -> Result<()>;
@@ -290,13 +290,7 @@ impl Session for OpenBrowser {
         // The error could repeat the password.
         let saved = in_time(call(&self.0, "agent_browser_auth_save", save)).await;
         saved.map_err(|_| anyhow!("the account could not be saved"))?;
-        let Err(error) = self.enter_password(account).await else {
-            return Ok(());
-        };
-        if self.forget(account).await.is_err() {
-            eprintln!("the refused password of {} is still saved", account.name);
-        }
-        Err(error)
+        self.enter_password(account).await
     }
 
     async fn forget(&self, account: &Account) -> Result<()> {

@@ -117,6 +117,8 @@ Everything after the user's name is the password. The program takes this message
 
 Only you can use them, and only as a message of their own. Anyone can send `/help`, and it shows what that person can use. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
 
+Answer a message with WhatsApp's reply and the bot also reads the one you answered, as what you are talking about and not as an order. A quoted password or code is left out.
+
 | Command | Does |
 |---|---|
 | `/help` or `/commands` | Explains the commands, with examples. Costs nothing |
@@ -174,6 +176,20 @@ The walls around the browser have a check of their own, in a throwaway container
 docker build -t assistant .
 bash container/test/check.sh assistant
 ```
+
+To try the bot with a real model without spending DeepSeek credit, use a NVIDIA one. Put `TEST_MODEL_API_KEY` in `.env`, and keep this running:
+
+```powershell
+node tools/nvidia.js 8899
+```
+
+Then, in another terminal. It has a database of its own, and no internet search:
+
+```powershell
+$env:DEEPSEEK_API_KEY="none"; $env:DEEPSEEK_BASE_URL="http://127.0.0.1:8899"; $env:SQLITE_PATH="try.db"; cargo run -- terminal
+```
+
+It does not show how DeepSeek itself behaves.
 
 ## Pull requests
 
