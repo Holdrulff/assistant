@@ -1,11 +1,12 @@
+use std::fmt;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Config, Limits};
-use crate::memory::{Memory, Message};
+use crate::memory::Message;
+use crate::models::{Host, Spec};
 
 pub struct Reply {
     /// Empty only when there are tool calls.
@@ -43,131 +44,191 @@ pub struct Found {
     pub output_tokens: u32,
 }
 
+/// Why a model gave no answer. Never has what the host wrote, which can carry an account id or a
+/// piece of the conversation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    Status(u16),
+    /// In this many seconds.
+    Timeout(u64),
+    NoConnection,
+    BadAnswer,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(code) => write!(f, "error {code}"),
+            Self::Timeout(seconds) => write!(f, "no answer in {seconds} s"),
+            Self::NoConnection => write!(f, "no connection"),
+            Self::BadAnswer => write!(f, "an empty or broken answer"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// What every model gets in a call, whichever one it is.
+pub struct Request<'a> {
+    pub messages: &'a [Message],
+    /// Can be null.
+    pub tools: &'a Value,
+    /// When off, the model has to answer instead of asking for tools.
+    pub may_call: bool,
+}
+
 /// Anything that can answer a conversation. Tests use a fake one.
 pub trait Model {
     /// Answers using only the internet.
-    async fn search(&self, messages: &[Message]) -> Result<Found>;
+    async fn search(&self, model: &Spec, messages: &[Message]) -> Result<Found, Failure>;
 
-    /// With `may_call` off, the model has to answer instead of asking for tools. `tools` can
-    /// be null.
-    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply>;
+    /// One try, for at most `wait`.
+    async fn complete(
+        &self,
+        model: &Spec,
+        effort: &str,
+        request: &Request<'_>,
+        wait: Duration,
+    ) -> Result<Reply, Failure>;
 }
 
-/// Calls the model, inside the budget. None means that there is no money for it.
-pub async fn ask(
-    model: &impl Model,
-    memory: &Memory,
-    limits: &Limits,
-    budget: f64,
-    messages: &[Message],
-    tools: &Value,
-    may_call: bool,
-) -> Result<Option<Reply>> {
-    let worst = limits.worst_case(messages, tools)?;
-    if memory.spent_today()? + worst > budget {
-        return Ok(None);
-    }
-    // Book first. If the call fails we may still be billed, so the booking stays.
-    let booking = memory.reserve(worst)?;
-    let reply = model.complete(messages, tools, may_call).await?;
-    let cost = limits.cost(reply.input_tokens, reply.output_tokens);
-    memory.settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
-    Ok(Some(reply))
-}
+/// DeepSeek wants the thinking of earlier calls back, and refuses the request without it. This
+/// takes its place when another model made the call.
+const NOT_MY_THINKING: &str = "I need this tool.";
 
+/// Searching takes longer than answering.
+const SEARCH_WAIT: Duration = Duration::from_secs(60);
+
+/// Talks to the hosts of the models, which all use the same format.
 #[derive(Clone)]
-pub struct DeepSeek {
+pub struct Api {
     http: reqwest::Client,
-    url: String,
-    api_key: String,
-    model: String,
-    reasoning_effort: String,
     max_tokens: u32,
 }
 
-impl DeepSeek {
-    pub fn new(config: &Config) -> Result<Self> {
+impl Api {
+    pub fn new(max_tokens: u32) -> Result<Self> {
         Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()?,
-            url: format!("{}/chat/completions", config.base_url.trim_end_matches('/')),
-            api_key: config.api_key.clone(),
-            model: config.model.clone(),
-            reasoning_effort: config.reasoning_effort.clone(),
-            max_tokens: config.limits.max_output_tokens,
+            http: reqwest::Client::builder().build()?,
+            max_tokens,
         })
     }
 
-    async fn ask(&self, body: &Value) -> Result<(Choice, Usage)> {
+    async fn ask(
+        &self,
+        model: &Spec,
+        body: &Value,
+        wait: Duration,
+    ) -> Result<(Choice, Usage), Failure> {
+        let explain = |error: reqwest::Error| match error {
+            error if error.is_timeout() => Failure::Timeout(wait.as_secs()),
+            error if error.is_decode() => Failure::BadAnswer,
+            _ => Failure::NoConnection,
+        };
         let response = self
             .http
-            .post(&self.url)
-            .bearer_auth(&self.api_key)
+            .post(format!(
+                "{}/chat/completions",
+                model.url.trim_end_matches('/')
+            ))
+            .bearer_auth(&model.key)
+            .timeout(wait)
             .json(body)
             .send()
             .await
-            .context("could not reach DeepSeek")?;
+            .map_err(explain)?;
         let status = response.status();
         if !status.is_success() {
-            bail!("DeepSeek answered with error {status}");
+            return Err(Failure::Status(status.as_u16()));
         }
-        let body: ApiResponse = response
-            .json()
-            .await
-            .context("unexpected format in the DeepSeek answer")?;
+        let body: ApiResponse = response.json().await.map_err(explain)?;
         let choice = body.choices.into_iter().next();
-        Ok((choice.context("DeepSeek sent no answer")?, body.usage))
+        Ok((choice.ok_or(Failure::BadAnswer)?, body.usage))
+    }
+
+    fn body(&self, model: &Spec, effort: &str, request: &Request<'_>) -> Value {
+        let mut messages = request.messages.to_vec();
+        let mut body = json!({ "model": model.id, "max_tokens": self.max_tokens });
+        let mut tools = !request.tools.is_null();
+        match model.host {
+            Host::DeepSeek => {
+                body["thinking"] = json!({ "type": "enabled" });
+                body["reasoning_effort"] = json!(effort);
+                for message in messages.iter_mut().filter(|m| !m.tool_calls.is_empty()) {
+                    message
+                        .reasoning_content
+                        .get_or_insert_with(|| NOT_MY_THINKING.into());
+                }
+            }
+            Host::Nvidia => {
+                match effort {
+                    "off" => {
+                        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                    }
+                    "high" => body["reasoning_effort"] = json!("high"),
+                    _ => body["reasoning_effort"] = json!("low"),
+                }
+                for message in &mut messages {
+                    message.reasoning_content = None;
+                }
+                // Not every model there obeys "none".
+                tools = tools && request.may_call;
+            }
+        }
+        if tools {
+            body["tools"] = request.tools.clone();
+            body["tool_choice"] = json!(if request.may_call { "auto" } else { "none" });
+        }
+        body["messages"] = json!(messages);
+        body
     }
 }
 
-impl Model for DeepSeek {
-    async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply> {
-        let mut body = json!({
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": self.max_tokens,
-            "thinking": { "type": "enabled" },
-            "reasoning_effort": self.reasoning_effort,
-        });
-        if !tools.is_null() {
-            body["tools"] = tools.clone();
-            body["tool_choice"] = json!(if may_call { "auto" } else { "none" });
-        }
-        let (choice, usage) = self.ask(&body).await?;
+impl Model for Api {
+    async fn complete(
+        &self,
+        model: &Spec,
+        effort: &str,
+        request: &Request<'_>,
+        wait: Duration,
+    ) -> Result<Reply, Failure> {
+        let body = self.body(model, effort, request);
+        let (choice, usage) = self.ask(model, &body, wait).await?;
         let mut text = choice.message.content.unwrap_or_default();
         let tool_calls = match choice.message.tool_calls {
-            Some(calls) if may_call => calls,
+            Some(calls) if request.may_call => calls,
             _ => Vec::new(),
         };
         if text.trim().is_empty() && tool_calls.is_empty() {
-            bail!("DeepSeek sent an empty answer");
+            return Err(Failure::BadAnswer);
         }
-        if choice.finish_reason == "length" && tool_calls.is_empty() {
+        if choice.finish_reason.as_deref() == Some("length") && tool_calls.is_empty() {
             text.push_str(" […answer cut at the limit]");
         }
+        // The others do not want theirs back, and nobody else may get it.
+        let reasoning = choice.message.reasoning_content;
         Ok(Reply {
             text,
             tool_calls,
-            reasoning: choice.message.reasoning_content,
+            reasoning: reasoning.filter(|_| model.host == Host::DeepSeek),
             input_tokens: usage.prompt_tokens,
             output_tokens: usage.completion_tokens,
         })
     }
 
-    async fn search(&self, messages: &[Message]) -> Result<Found> {
+    async fn search(&self, model: &Spec, messages: &[Message]) -> Result<Found, Failure> {
         // Thinking is off: with it, one question made nine searches and read 25 times more.
         let body = json!({
-            "model": self.model,
+            "model": model.id,
             "messages": messages,
             "tools": [{ "type": "deepseek_web_search" }, { "type": "deepseek_read_url" }],
             "max_tokens": self.max_tokens,
             "thinking": { "type": "disabled" },
         });
-        let (choice, usage) = self.ask(&body).await?;
+        let (choice, usage) = self.ask(model, &body, SEARCH_WAIT).await?;
         let text = choice.message.content.unwrap_or_default();
         if text.trim().is_empty() {
-            bail!("DeepSeek found nothing to say");
+            return Err(Failure::BadAnswer);
         }
         let citations = choice.message.annotations.unwrap_or_default().into_iter();
         let steps = choice.message.server_tool_calls.unwrap_or_default();
@@ -196,7 +257,7 @@ struct ApiResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: ApiMessage,
-    finish_reason: String,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +308,7 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use super::*;
+    use crate::models::tests::fakes;
 
     #[tokio::test]
     async fn search_sends_only_the_web_tools_and_brings_the_pages() {
@@ -257,9 +319,9 @@ mod tests {
                 {"action":{"type":"read_link","url":"https://c.com"},"status":"failed"},
                 {"action":{"type":"search","queries":["x"]},"status":"completed"}]}]}}],
             "usage":{"prompt_tokens":9,"completion_tokens":3}}"#;
-        let (model, server) = serve("200 OK", body);
+        let (model, spec, server) = serve("200 OK", body);
         let found = model
-            .search(&[Message::new("user", "dollar?")])
+            .search(&spec, &[Message::new("user", "dollar?")])
             .await
             .unwrap();
         assert_eq!(found.text, "5.73");
@@ -280,12 +342,13 @@ mod tests {
     async fn search_without_text_is_an_error() {
         let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":""}}],
             "usage":{"prompt_tokens":9,"completion_tokens":3}}"#;
-        let (model, _server) = serve("200 OK", body);
-        assert!(model.search(&[Message::new("user", "x")]).await.is_err());
+        let (model, spec, _server) = serve("200 OK", body);
+        let found = model.search(&spec, &[Message::new("user", "x")]).await;
+        assert_eq!(found.err(), Some(Failure::BadAnswer));
     }
 
     /// Local server that answers one request and hands back what it received.
-    fn serve(status: &str, body: &str) -> (DeepSeek, JoinHandle<String>) {
+    fn serve(status: &str, body: &str) -> (Api, Spec, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let response = format!(
@@ -305,15 +368,17 @@ mod tests {
             socket.write_all(response.as_bytes()).unwrap();
             String::from_utf8(request).unwrap()
         });
-        let model = DeepSeek {
+        let model = Api {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            url,
-            api_key: "secret-key".into(),
-            model: "test-model".into(),
-            reasoning_effort: "low".into(),
             max_tokens: 7,
         };
-        (model, server)
+        let spec = Spec {
+            id: "test-model".into(),
+            key: "secret-key".into(),
+            url,
+            ..fakes().remove(0)
+        };
+        (model, spec, server)
     }
 
     fn answer(content: &str, finish_reason: &str) -> String {
@@ -324,17 +389,108 @@ mod tests {
         .to_string()
     }
 
-    async fn ask(model: &DeepSeek) -> Result<Reply> {
-        let tools = json!(["a tool"]);
-        model
-            .complete(&[Message::new("user", "hi")], &tools, true)
-            .await
+    async fn ask(model: &Api, spec: &Spec) -> Result<Reply, Failure> {
+        ask_with(model, spec, &[Message::new("user", "hi")], true).await
+    }
+
+    async fn ask_with(
+        model: &Api,
+        spec: &Spec,
+        messages: &[Message],
+        may_call: bool,
+    ) -> Result<Reply, Failure> {
+        let request = Request {
+            messages,
+            tools: &json!(["a tool"]),
+            may_call,
+        };
+        let wait = Duration::from_secs(1);
+        model.complete(spec, "low", &request, wait).await
+    }
+
+    fn sent(server: JoinHandle<String>) -> Value {
+        let request = server.join().unwrap();
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn another_host_gets_nothing_that_only_deepseek_knows() {
+        let thought = Message {
+            reasoning_content: Some("private thinking".into()),
+            ..Message::new("assistant", "x")
+        };
+        let (model, spec, server) = serve("200 OK", &answer("hello", "stop"));
+        let spec = Spec {
+            host: Host::Nvidia,
+            ..spec
+        };
+        ask_with(&model, &spec, &[thought], false).await.unwrap();
+        assert_eq!(
+            sent(server),
+            json!({
+                "model": "test-model",
+                "messages": [{ "role": "assistant", "content": "x" }],
+                "max_tokens": 7,
+                "reasoning_effort": "low",
+            })
+        );
+        let (model, spec, server) = serve("200 OK", &tool_answer());
+        let spec = Spec {
+            host: Host::Nvidia,
+            ..spec
+        };
+        let (tools, messages) = (Value::Null, []);
+        let request = Request {
+            messages: &messages,
+            tools: &tools,
+            may_call: true,
+        };
+        let wait = Duration::from_secs(1);
+        let reply = model.complete(&spec, "off", &request, wait).await.unwrap();
+        assert_eq!(reply.reasoning, None);
+        let sent = sent(server);
+        assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(sent.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn deepseek_gets_a_stand_in_for_the_thinking_of_another() {
+        let calls = serde_json::from_str::<Value>(&tool_answer()).unwrap();
+        let calls = calls["choices"][0]["message"]["tool_calls"].clone();
+        let asked = Message {
+            tool_calls: serde_json::from_value(calls).unwrap(),
+            ..Message::new("assistant", "")
+        };
+        let (model, spec, server) = serve("200 OK", &answer("hello", "stop"));
+        ask_with(&model, &spec, &[asked], true).await.unwrap();
+        assert_eq!(
+            sent(server)["messages"][0]["reasoning_content"],
+            NOT_MY_THINKING
+        );
+    }
+
+    #[tokio::test]
+    async fn says_why_there_was_no_answer() {
+        let (model, mut spec, _server) = serve("200 OK", "not json");
+        assert_eq!(ask(&model, &spec).await.err(), Some(Failure::BadAnswer));
+        // Accepts and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        spec.url = format!("http://{}", listener.local_addr().unwrap());
+        assert_eq!(ask(&model, &spec).await.err(), Some(Failure::Timeout(1)));
+        // Hangs up.
+        let server = thread::spawn(move || {
+            for socket in listener.incoming().take(2) {
+                drop(socket);
+            }
+        });
+        assert_eq!(ask(&model, &spec).await.err(), Some(Failure::NoConnection));
+        drop(server);
     }
 
     #[tokio::test]
     async fn sends_the_request_and_reads_the_reply() {
-        let (model, server) = serve("200 OK", &answer("hello", "stop"));
-        let reply = ask(&model).await.unwrap();
+        let (model, spec, server) = serve("200 OK", &answer("hello", "stop"));
+        let reply = ask(&model, &spec).await.unwrap();
         assert_eq!(reply.text, "hello");
         assert_eq!((reply.input_tokens, reply.output_tokens), (11, 3));
 
@@ -376,8 +532,8 @@ mod tests {
 
     #[tokio::test]
     async fn reads_tool_calls() {
-        let (model, _server) = serve("200 OK", &tool_answer());
-        let reply = ask(&model).await.unwrap();
+        let (model, spec, _server) = serve("200 OK", &tool_answer());
+        let reply = ask(&model, &spec).await.unwrap();
         assert_eq!(reply.tool_calls[0].id, "c1");
         assert_eq!(reply.tool_calls[0].function.name, "remember");
         assert_eq!(reply.reasoning.as_deref(), Some("hm"));
@@ -385,36 +541,41 @@ mod tests {
 
     #[tokio::test]
     async fn last_step_forbids_tool_calls() {
-        let (model, server) = serve("200 OK", &tool_answer());
-        let reply = model.complete(&[], &json!([]), false).await;
+        let (model, spec, server) = serve("200 OK", &tool_answer());
+        let reply = ask_with(&model, &spec, &[], false).await;
         assert!(reply.is_err());
         assert!(server.join().unwrap().contains(r#""tool_choice":"none""#));
     }
 
     #[tokio::test]
     async fn without_tools_the_request_does_not_mention_them() {
-        let (model, server) = serve("200 OK", &answer("hello", "stop"));
-        model.complete(&[], &Value::Null, false).await.unwrap();
+        let (model, spec, server) = serve("200 OK", &answer("hello", "stop"));
+        let request = Request {
+            messages: &[],
+            tools: &Value::Null,
+            may_call: false,
+        };
+        let wait = Duration::from_secs(1);
+        model.complete(&spec, "low", &request, wait).await.unwrap();
         assert!(!server.join().unwrap().contains("tool"));
     }
 
     #[tokio::test]
     async fn marks_a_cut_reply() {
-        let (model, _server) = serve("200 OK", &answer("beginning", "length"));
-        assert!(ask(&model).await.unwrap().text.contains("cut"));
+        let (model, spec, _server) = serve("200 OK", &answer("beginning", "length"));
+        assert!(ask(&model, &spec).await.unwrap().text.contains("cut"));
     }
 
     #[tokio::test]
     async fn empty_reply_is_an_error() {
-        let (model, _server) = serve("200 OK", &answer(" ", "stop"));
-        assert!(ask(&model).await.is_err());
+        let (model, spec, _server) = serve("200 OK", &answer(" ", "stop"));
+        assert!(ask(&model, &spec).await.is_err());
     }
 
     #[tokio::test]
     async fn http_error_shows_the_status_but_not_the_key() {
-        let (model, _server) = serve("401 Unauthorized", r#"{"error":"secret-key"}"#);
-        let error = format!("{:#}", ask(&model).await.err().unwrap());
-        assert!(error.contains("401"));
-        assert!(!error.contains("secret-key"));
+        let (model, spec, _server) = serve("401 Unauthorized", r#"{"error":"secret-key"}"#);
+        let error = ask(&model, &spec).await.err().unwrap();
+        assert_eq!(error.to_string(), "error 401");
     }
 }

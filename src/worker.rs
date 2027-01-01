@@ -96,6 +96,9 @@ impl<M: Model, C: Channel> Worker<M, C> {
     async fn step(&mut self) -> Result<bool> {
         self.clean_log()?;
         self.harness.queue_summary(unix_now()?)?;
+        if self.tell_notices().await? {
+            return Ok(true);
+        }
         if let Ok(report) = self.reports.try_recv() {
             self.tell(report).await?;
             return Ok(true);
@@ -149,6 +152,21 @@ impl<M: Model, C: Channel> Worker<M, C> {
         self.channel.ready().await;
         self.deliver(chat, SECRET_LEFT).await?;
         self.check_failures()
+    }
+
+    /// Tells the owner which model stopped, when it was not in their own conversation.
+    async fn tell_notices(&mut self) -> Result<bool> {
+        let Some(owner) = self.inbox.owner_chat()? else {
+            return Ok(false);
+        };
+        let Some(notices) = self.harness.router.take_notices() else {
+            return Ok(false);
+        };
+        self.pause().await?;
+        self.channel.ready().await;
+        self.deliver(&owner, &notices).await?;
+        self.check_failures()?;
+        Ok(true)
     }
 
     async fn send_answers(
@@ -1422,6 +1440,29 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(!sent[0].1.contains("fake failure"));
         assert_eq!(w.inbox.state("a"), "completed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_owner_hears_that_a_contact_got_no_answer() {
+        let mut w = worker(":memory:", FakeModel::default(), FakeChannel::default());
+        // So that there is a chat with the owner.
+        w.inbox.add(&message("a")).unwrap();
+        drain(&mut w).await;
+        w.channel.sent.borrow_mut().clear();
+        w.harness.model.fail = true;
+        for id in ["b", "c"] {
+            let mut theirs = ana(id);
+            theirs.chat = "ana".into();
+            w.inbox.add(&theirs).unwrap();
+            steps(&mut w).await;
+        }
+        let owner = w.inbox.owner_chat().unwrap().unwrap();
+        let sent = w.channel.sent.borrow();
+        let (told, others): (Vec<_>, Vec<_>) = sent.iter().partition(|(chat, _)| *chat == owner);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].1.contains("deepseek is not answering (error 500)"));
+        assert_eq!(others.len(), 2);
+        assert!(others.iter().all(|(_, text)| text == APOLOGY));
     }
 
     #[tokio::test(start_paused = true)]

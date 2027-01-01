@@ -3,7 +3,7 @@ mod facts;
 pub use facts::{Fact, NewFact};
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::contacts::Person;
@@ -80,6 +80,10 @@ impl Memory {
                  input_tokens INTEGER,
                  output_tokens INTEGER,
                  cost_usd REAL NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 name TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         // Before contacts could write, every message was the owner's.
@@ -139,6 +143,21 @@ impl Memory {
             .db
             .query_row(sql, [utc_offset], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(format!("{}, {time}", DAYS[usize::from(day)]))
+    }
+
+    /// Something the owner chose with a command.
+    pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        let sql = "SELECT value FROM settings WHERE name = ?1";
+        let value = self.db.query_row(sql, [name], |row| row.get(0));
+        Ok(value.optional()?)
+    }
+
+    pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)",
+            [name, value],
+        )?;
+        Ok(())
     }
 
     /// US$ spent today. The day turns at midnight UTC (9 pm in Brasilia).

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/Holdrulff/assistant/actions/workflows/ci.yml)
 
-A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek, with memory. It reads the internet, sends reminders and, after my "yes", writes to my contacts. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md) and [specs](specs).
+A Rust harness that talks to me and my saved contacts over WhatsApp using DeepSeek or a model I choose, with memory. It reads the internet, sends reminders and, after my "yes", writes to my contacts. The full plan is in [PERSONAL_HARNESS_SPEC.md](PERSONAL_HARNESS_SPEC.md) and [specs](specs).
 
 > It uses an unofficial client. This may break WhatsApp's terms and the number may be suspended. Link a secondary number, never your main one.
 
@@ -38,7 +38,7 @@ The bot remembers in three ways, all in its own SQLite database:
 - **Facts:** short notes about the person, such as work, family, appointments and how they like to be answered. The model saves them by itself, without saying so, and sees them in every conversation. When something changes, the new fact takes the place of the old one.
 - **Search:** the model can look through every older message. It matches words, not meaning.
 
-Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to DeepSeek. To be warned about a date, ask for a reminder.
+Use `/memory` now and then to see what it saved about you: it can get things wrong. It is told never to save passwords, codes or card numbers, but **do not send them**: the messages themselves are kept and go to the model. To be warned about a date, ask for a reminder.
 
 ### Reminders
 
@@ -113,6 +113,23 @@ Everything after the user's name is the password. The program takes this message
 - Banks, gov.br, WhatsApp and most email are refused: whoever has one of them can take the rest. Google is accepted: **do not use your main one**, since its email can reset your other passwords. The list, `container/never`, is short, so do not add others like them.
 - Whoever holds your unlocked phone can use these accounts. Whoever controls your PC has the passwords.
 
+### Models
+
+DeepSeek answers by default. With a free [NVIDIA key](https://build.nvidia.com) in `NVIDIA_API_KEY` (`.env`) there are three more: `super`, `qwen` and `inkling`. `/model qwen` changes the model of **your** conversation, and `/effort high` how much it thinks. Both survive a restart.
+
+When a model does not answer, another one takes over and you read, for example: "qwen is not answering (error 503). I am using super for now." You are told once, and again when the one you chose is back.
+
+| Work | Models |
+|---|---|
+| Your conversation | The one you chose, then `super`, `inkling`, `qwen` and `deepseek` |
+| The browser | `super`, then `deepseek` |
+| The browser, with one of your accounts | `deepseek` only |
+| Your contacts, and internet searches | `deepseek` only |
+
+> **NVIDIA's free service is for tests.** Its terms forbid personal data, and it may use what you write, and what the bot knows about you, to improve its models. With the key set, your conversation can go there even if you never use `/model`, when DeepSeek fails. What the bot tells you about a page of your accounts becomes part of the conversation. Without the key, everything stays on DeepSeek.
+
+To check a model before adding it to the list, with invented data: `cargo build`, then `node tools/models.js <model id>`.
+
 ### Commands
 
 Only you can use them, and only as a message of their own. Anyone can send `/help`, and it shows what that person can use. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
@@ -129,6 +146,10 @@ Answer a message with WhatsApp's reply and the bot also reads the one you answer
 | `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
 | `/login <user> <password>` | Signs in to the site that is open, when the bot asks for it |
+| `/model` | Lists the models for your conversation, and which ones are not answering |
+| `/model <name>` | Changes to one |
+| `/effort` | Lists how much your model can think |
+| `/effort <level>` | Changes it |
 | `/accounts` | Lists the sites it can sign in to |
 | `/accounts signout <name>` | Forgets a session. The password stays |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
@@ -208,7 +229,9 @@ It does not show how DeepSeek itself behaves.
 | `src/contacts.rs` | Copy of the phone's address book: who may get answers |
 | `src/instinct.rs` | Turns anything Instinct sends into text for the owner |
 | `src/harness.rs` | Joins memory, model, commands and spending cap |
-| `src/llm.rs` | Talks to DeepSeek |
+| `src/models.rs` | The list of models, with their prices and efforts |
+| `src/router.rs` | Picks the model for each kind of work, and another when one fails |
+| `src/llm.rs` | Talks to the hosts of the models |
 | `src/memory.rs` | Messages and spending in SQLite |
 | `src/memory/facts.rs` | Facts about each person, and search |
 | `src/tasks.rs` | Reminders and messages for later, and what waits for a "yes" |
@@ -224,7 +247,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 ## Cost
 
 - Default cap: US$ 0.25 per day. The day turns at midnight UTC (9 pm in Brasilia).
-- Before each call, the worst possible cost is reserved; afterwards, it is replaced by the real one. If the call fails, the reservation stays, because DeepSeek may have charged for it.
+- Before each call, the worst possible cost is reserved; afterwards, it is replaced by the real one. If the call fails, the reservation stays, because the host may have charged for it. The NVIDIA models cost nothing, so they also answer after the cap.
 - The default prices are the peak ones and ignore the cache discount, so real spending tends to be lower. Check the [current prices](https://api-docs.deepseek.com/quick_start/pricing/).
 
 - An internet search is the exception: its size is only known afterwards. US$ 0.01 is reserved, and one search can go over that. Most questions cost about US$ 0.004 in total; a link that does not open cost 0.011.
@@ -234,7 +257,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 - **Repeated message:** it enters only once.
 - **The program died before answering:** the message is saved and gets answered when it comes back.
 - **The program died while sending:** there is no way to know if it arrived. It is marked `failed` and not sent again, so it never arrives twice.
-- **DeepSeek failed:** you get a short notice, always in English; the details are in the log.
+- **A model failed:** with `NVIDIA_API_KEY`, another one answers and you read which one failed and the code. Without it, or if all fail, you read the code of each. Notices are always in English.
 
 ## Current limits
 
