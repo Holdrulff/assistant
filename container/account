@@ -1,0 +1,86 @@
+#!/bin/sh
+# Keeps the user names and passwords that the browser signs in with. Used on the PC:
+#   docker compose exec assistant account key
+#   docker compose exec assistant account add <name> <address of the sign-in page>
+#   docker compose exec assistant account list
+#   docker compose exec assistant account remove <name>
+set -eu
+
+# Whoever has one of these can take everything else.
+never="gov.br whatsapp.com
+google.com gmail.com outlook.com live.com hotmail.com microsoft.com microsoftonline.com yahoo.com
+yahoo.com.br icloud.com apple.com proton.me uol.com.br bol.com.br terra.com.br
+nubank.com.br itau.com.br bradesco.com.br bb.com.br santander.com.br inter.co bancointer.com.br
+c6bank.com.br btgpactual.com safra.com.br sicredi.com.br sicoob.com.br banrisul.com.br
+neon.com.br original.com.br xpi.com.br rico.com.vc clear.com.br mercadopago.com mercadopago.com.br
+picpay.com pagseguro.uol.com.br pagbank.com.br paypal.com wise.com stripe.com binance.com
+coinbase.com mercadobitcoin.com.br"
+
+stop() {
+  echo "$1" >&2
+  exit 1
+}
+
+vault() { HOME=/home/browser as-user browser "$@"; }
+
+# What the bot may know: names and addresses.
+publish() {
+  vault sh -c 'agent-browser auth list --json >/run/browser/accounts.new &&
+    mv /run/browser/accounts.new /run/browser/accounts'
+}
+
+valid_name() {
+  case $1 in '' | *[!a-z0-9-]* | ?????????????????????*) return 1 ;; esac
+}
+
+if [ "${1:-}" = key ]; then
+  od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+  echo
+  exit
+fi
+
+VAULT_KEY=${VAULT_KEY:-}
+[ "${#VAULT_KEY}" = 64 ] || stop "First put a VAULT_KEY in .env, as .env.example says, and restart."
+export AGENT_BROWSER_ENCRYPTION_KEY="$VAULT_KEY"
+unset VAULT_KEY DEEPSEEK_API_KEY
+
+action=${1:-}
+name=${2:-}
+url=${3:-}
+case $action in
+  publish) publish ;;
+  list) vault agent-browser auth list ;;
+  remove)
+    valid_name "$name" || stop "Which account?"
+    vault agent-browser auth delete "$name"
+    vault rm -f "/home/browser/.agent-browser/kept/$name.enc"
+    publish
+    ;;
+  add)
+    valid_name "$name" || stop "The name takes only small letters, digits and -, at most 20."
+    host=$(echo "${url#*://}" | tr 'A-Z' 'a-z' | sed 's|[/?#].*||; s|:[0-9]*$||; s|\.$||')
+    case $url in
+      *@* | *\\*) stop "That address is not accepted." ;;
+      https://*) ;;
+      # No dot: a practice site on this machine.
+      http://*) case $host in *.*) stop "The address must start with https://" ;; esac ;;
+      *) stop "The address must start with https://" ;;
+    esac
+    for site in $never; do
+      case .$host in *."$site") stop "$site is never kept here: whoever has it can take the rest." ;; esac
+    done
+    printf 'User name: '
+    read -r user
+    # Typed without being shown.
+    trap 'stty echo 2>/dev/null || true' EXIT
+    stty -echo 2>/dev/null || true
+    printf 'Password (it does not appear): '
+    IFS= read -r password
+    echo
+    printf '%s' "$password" | vault agent-browser auth save "$name" --url "$url" --username "$user" --password-stdin
+    # An earlier session may be of someone else.
+    vault rm -f "/home/browser/.agent-browser/kept/$name.enc"
+    publish
+    ;;
+  *) stop "Use: account add <name> <address>, account list or account remove <name>" ;;
+esac

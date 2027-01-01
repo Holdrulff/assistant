@@ -1,0 +1,5 @@
+#!/bin/sh
+start-browser || echo "The browser did not start: the bot runs without it." >&2
+# The bot never has the key of the vault.
+unset VAULT_KEY
+exec as-user bot assistant "$@"

@@ -70,6 +70,41 @@ Ask about today's world, or send a link. The addresses it used come under the an
 
 The pages are read by a separate call that has no memory, no conversation and no tools. So an order hidden in a page has nothing to steal. After reading the internet, the bot can only save or erase facts in your next message, and it only opens links that you wrote.
 
+When DeepSeek cannot open a link **you** sent, the bot opens it in a browser of its own, inside the container. Nothing to set up. That browser runs as another user, which cannot read the bot's data or keys and cannot reach your PC or home network. It keeps no cookies, and gives up on pages that ask to log in or to prove you are not a robot. Rebuild the image once a month, to update Chromium: `docker compose build --pull --no-cache`, then `docker compose up -d`.
+
+### Doing things on a site
+
+Send a link and say what to do: "go to https://... and order 10 loaves in my name", "fill in this form and show me before sending", "send me a picture of this site". Only you can.
+
+- **Every button needs your "yes".** The bot sends a picture, the site's address, the button and what it filled in. `yes` or `sim` alone presses it; anything else stops the task. If the page changed in the meantime, it asks again. Look at the picture: a field that already came filled in is only there.
+- Following links and filling in fields do not ask, because nothing is sent yet. Some sites do send what you type at once.
+- If something is missing, it asks you. Never answer with a password or a code.
+- One task at a time: at most 15 actions, 2 minutes of work and US$ 0.03. It waits 10 minutes for you, and answers other people meanwhile. A restart drops it. You are told of both.
+- It is told never to buy or pay. Prices and sites can trick it, so the last word is your "yes".
+
+### Your accounts on sites
+
+The bot can sign in to a site for you: "what are my grades on school?". **Start with an account you can afford to lose.** Sites can block robots, and what is on the page goes to DeepSeek.
+
+Accounts are added on the PC, never on WhatsApp. First make a key, and put it in `.env` as `VAULT_KEY`:
+
+    docker compose exec assistant account key
+    docker compose up -d
+
+Then add one. It asks for the user name and the password, and does not show the password:
+
+    docker compose exec assistant account add school https://school.example/login
+
+`account list` shows them, and `account remove school` erases one.
+
+- The password is kept encrypted, and only the browser's user reads it. The model, WhatsApp, the logs and the bot itself never see it. It is typed only on the site it was saved for.
+- **It signs in only after your "yes"**, and each button inside asks again. Inside an account it cannot open other sites or write on them.
+- If the site asks for a code, the bot asks you for it. Send only the code. It is typed once, erased, and never shown to a model. If you take more than 5 minutes, it is not used. **Send a code only when the message starts with 🔑 and you have just said "yes" to that account.**
+- If the site wants an approval on your phone, approve it and answer `ok`.
+- The session is kept, encrypted, so the next time usually needs no password or code. `/accounts signout school` forgets it.
+- Banks, email, gov.br and WhatsApp are refused: whoever has one of them can take the rest. The list is short, so do not add others like them.
+- Whoever holds your unlocked phone can use these accounts. Whoever controls your PC has the passwords.
+
 ### Commands
 
 Only you can use them, and only as a message of their own. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
@@ -82,6 +117,8 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
 | `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
+| `/accounts` | Lists the sites it can sign in to |
+| `/accounts signout <name>` | Forgets a session. The password stays |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
 `/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.
@@ -121,6 +158,13 @@ No key and no cost, with a fake model and server. GitHub runs the same on every 
 docker build --target test --progress plain .
 ```
 
+The walls around the browser have a check of their own, in a throwaway container without internet:
+
+```powershell
+docker build -t assistant .
+bash container/test/check.sh assistant
+```
+
 ## Pull requests
 
 `main` only changes through a pull request. On each one, a NVIDIA model reads the diff and the source, checks its own report in a second pass, and leaves a comment (`.github/review.sh`). It needs the `NVIDIA_API_KEY` secret, can be wrong, and does not block the merge.
@@ -144,6 +188,9 @@ docker build --target test --progress plain .
 | `src/tasks.rs` | Reminders and messages for later, and what waits for a "yes" |
 | `src/tools.rs` | What the model may ask the program to do |
 | `src/web.rs` | The internet: which links may be opened, and which sources to show |
+| `src/browser.rs` | Talks to our own browser |
+| `src/browse.rs` | Does a task on a site, and stops before each button |
+| `container/` | Starts the container, and the walls around the browser |
 | `src/config.rs` | Reads the settings from the environment |
 
 Tests are at the end of each file. The memory tests are in `harness.rs`, which uses it for real.
@@ -166,8 +213,10 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 ## Current limits
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
-- Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
-- DeepSeek can refuse to open some sites, such as social networks. The bot then says it could not read the page.
+- It reads text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
+- Some sites refuse robots, such as Reddit and Mercado Livre. The bot then says it could not read the page.
+- A site that your PC blocks, for example in the `hosts` file, stays blocked for the bot's browser.
+- The image only works on x86-64 computers.
 - The model may write something about you in a search. It is told not to, but the code cannot check it.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.

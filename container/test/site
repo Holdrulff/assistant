@@ -1,0 +1,55 @@
+#!/bin/sh
+# A tiny web site for the tests: answers one request from stdin.
+read -r method path _
+size=0
+cookie=
+while read -r name value && [ "$name" != "$(printf '\r')" ] && [ -n "$name" ]; do
+  case $name in
+    [Cc]ontent-[Ll]ength:) size=$(echo "$value" | tr -d '\r') ;;
+    [Cc]ookie:) cookie=$value ;;
+  esac
+done
+body=
+[ "$size" = 0 ] || body=$(head -c "$size")
+page() {
+  printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n%s' "$1"
+}
+# Goes on with a cookie that says how far the sign-in went.
+enter() {
+  printf 'HTTP/1.1 302 Found\r\nSet-Cookie: %s; Path=/; Max-Age=9999\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$2"
+}
+go() {
+  printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+}
+user='<label>User <input name="user"></label>'
+pass='<label>Password <input name="pass" type="password"></label>'
+form() { page "<form method=post>$1<button>Sign in</button></form>"; }
+case "$cookie" in *in=yes*) in=yes ;; *) in=no ;; esac
+case "$method $path $in" in
+  "GET /login yes" | "GET /coded yes") go /inside ;;
+  "GET /login no" | "GET /coded no") form "$user$pass" ;;
+  "GET /two "*) form "$user" ;;
+  "POST /two "*) form "$pass" | sed 's/method=post/method=post action=\/login/' ;;
+  "POST /login "* | "POST /coded "*)
+    case "$path $body" in
+      *pass=walrus-Pass-9) [ "$path" = /login ] && enter in=yes /inside || enter half=yes /code ;;
+      *) page "Wrong password" ;;
+    esac ;;
+  "GET /code "*) form '<label>Code <input name="code"></label>' ;;
+  "POST /code "*) [ "$body" = code=482913 ] && enter in=yes /inside || page "Wrong code" ;;
+  "GET /inside yes") page "Welcome Joe <a href=/other>Other</a>" ;;
+  "GET /inside no") go /login ;;
+  *) false ;;
+esac && exit
+case $path in
+  /page) page '<title>Test</title><script>document.write("written by " + "javascript")</script>' ;;
+  /late) page '<p id=a>Loading</p><script>setTimeout(() => { a.textContent = "written later" }, 1500)</script>' ;;
+  /secret) page 'the secret of the house' ;;
+  /to-secret) go http://site:81/secret ;;
+  /to-proxy) go http://127.0.0.1:4750/ ;;
+  /to-file) go file:///etc/passwd ;;
+  /stuck) sleep 60 ;;
+  /loop) page '<script>while (true) {}</script>' ;;
+  /memory) page '<script>const all = []; while (true) all.push(new Uint8Array(5e7).fill(1))</script>' ;;
+  *) page 'nothing here' ;;
+esac

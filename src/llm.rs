@@ -48,7 +48,8 @@ pub trait Model {
     /// Answers using only the internet.
     async fn search(&self, messages: &[Message]) -> Result<Found>;
 
-    /// With `may_call` off, the model has to answer instead of asking for tools.
+    /// With `may_call` off, the model has to answer instead of asking for tools. `tools` can
+    /// be null.
     async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply>;
 }
 
@@ -99,15 +100,17 @@ impl DeepSeek {
 
 impl Model for DeepSeek {
     async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply> {
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": if may_call { "auto" } else { "none" },
             "max_tokens": self.max_tokens,
             "thinking": { "type": "enabled" },
             "reasoning_effort": self.reasoning_effort,
         });
+        if !tools.is_null() {
+            body["tools"] = tools.clone();
+            body["tool_choice"] = json!(if may_call { "auto" } else { "none" });
+        }
         let (choice, usage) = self.ask(&body).await?;
         let mut text = choice.message.content.unwrap_or_default();
         let tool_calls = match choice.message.tool_calls {
@@ -363,6 +366,13 @@ mod tests {
         let reply = model.complete(&[], &json!([]), false).await;
         assert!(reply.is_err());
         assert!(server.join().unwrap().contains(r#""tool_choice":"none""#));
+    }
+
+    #[tokio::test]
+    async fn without_tools_the_request_does_not_mention_them() {
+        let (model, server) = serve("200 OK", &answer("hello", "stop"));
+        model.complete(&[], &Value::Null, false).await.unwrap();
+        assert!(!server.join().unwrap().contains("tool"));
     }
 
     #[tokio::test]

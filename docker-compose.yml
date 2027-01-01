@@ -2,10 +2,23 @@ services:
   assistant:
     build: .
     env_file: .env
+    init: true
+    # What the start script needs. The programs it starts have none of these.
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, SETPCAP, NET_ADMIN, CHOWN]
+    security_opt:
+      - no-new-privileges:true
+      # Docker's own profile, plus what Chromium's sandbox needs.
+      - seccomp=container/seccomp.json
+    mem_limit: 1g
+    shm_size: 256m
     volumes:
       - data:/data
+      # Passwords and sessions, encrypted. Only the browser's user reads it.
+      - vault:/home/browser/.agent-browser
     stdin_open: true
     tty: true
 
 volumes:
+  vault:
   data:

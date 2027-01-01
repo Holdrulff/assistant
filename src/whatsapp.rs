@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use tokio::sync::{Notify, mpsc};
+use whatsapp_rust::download::MediaType;
+use whatsapp_rust::media::{self, ImageOptions};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, EventKind};
 use whatsapp_rust::wacore::types::message::MessageSource;
 use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePolicy, WAPatchName};
@@ -218,6 +221,19 @@ impl Channel for WhatsApp {
     async fn send(&self, chat: &str, text: &str) -> Result<()> {
         let chat: Jid = chat.parse().context("invalid chat address")?;
         self.0.send_text(&chat, text).await?;
+        Ok(())
+    }
+
+    async fn send_picture(&self, chat: &str, jpeg: &[u8], caption: &str) -> Result<()> {
+        let chat: Jid = chat.parse().context("invalid chat address")?;
+        let options = UploadOptions::default();
+        let upload = self
+            .0
+            .upload(jpeg.into(), MediaType::Image, options)
+            .await?;
+        let options = ImageOptions::default().with_caption(caption);
+        let message = media::image_message(upload, options);
+        self.0.send_message(&chat, message).await?;
         Ok(())
     }
 }

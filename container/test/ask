@@ -1,0 +1,24 @@
+#!/bin/sh
+# Opens an address as the bot does and prints the answers. Runs inside the container.
+# Usage: ask <address> [most seconds to wait] [command to run while the page is open]
+folder=$(mktemp -d)
+mkfifo "$folder/in"
+socat -t 1 - UNIX-CONNECT:/run/browser/mcp.sock <"$folder/in" >"$folder/out" &
+talk=$!
+exec 3>"$folder/in"
+cat >&3 <<X
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_browser_open","arguments":{"url":"$1"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_browser_wait_ms","arguments":{"ms":3000}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"agent_browser_get_text","arguments":{"selector":"body"}}}
+X
+left=${2:-30}
+while [ "$left" -gt 0 ] && ! grep -q '"id":3' "$folder/out"; do
+  sleep 1
+  left=$((left - 1))
+done
+cat "$folder/out"
+[ -z "${3:-}" ] || sh -c "$3"
+kill "$talk"
+rm -rf "$folder"
