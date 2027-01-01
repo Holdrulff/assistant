@@ -249,7 +249,9 @@ On a practice site with made-up accounts. The first runs used DeepSeek; the late
 - "Open my Gmail" reached Google's sign-in page and asked for `/login`. It stopped there.
 - The made-up passwords were in no log and no table.
 
-**Not proved:** signing in to a real account, and the fixes above with DeepSeek.
+- DeepSeek again, after the fixes: three conversations with two pages, a wrong password, a code and a post. All right, for US$ 0.034.
+
+**Not proved:** signing in to a real account.
 
 ## Must be tested
 
