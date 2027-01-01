@@ -35,7 +35,7 @@ fi
 VAULT_KEY=${VAULT_KEY:-}
 [ "${#VAULT_KEY}" = 64 ] || stop "First put a VAULT_KEY in .env, as .env.example says, and restart."
 export AGENT_BROWSER_ENCRYPTION_KEY="$VAULT_KEY"
-unset VAULT_KEY DEEPSEEK_API_KEY
+unset VAULT_KEY DEEPSEEK_API_KEY NVIDIA_API_KEY TEST_MODEL_API_KEY
 
 action=${1:-}
 name=${2:-}

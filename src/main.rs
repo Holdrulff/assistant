@@ -8,8 +8,10 @@ mod inbox;
 mod instinct;
 mod llm;
 mod memory;
+mod models;
 mod operator;
 mod pacer;
+mod router;
 mod tasks;
 mod terminal;
 mod tools;
@@ -18,6 +20,7 @@ mod whatsapp;
 mod worker;
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -26,9 +29,10 @@ use config::Config;
 use contacts::Contacts;
 use desk::Desk;
 use harness::Harness;
-use llm::DeepSeek;
+use llm::Api;
 use memory::Memory;
 use operator::Operator;
+use router::Router;
 use tasks::Tasks;
 use tokio::sync::mpsc::unbounded_channel;
 use whatsapp::Owner;
@@ -42,11 +46,14 @@ async fn main() -> Result<()> {
     memory
         .local_time(&config.utc_offset)
         .context("invalid value in UTC_OFFSET, use something like -03:00")?;
-    let model = DeepSeek::new(&config)?;
+    let max_output_tokens = config.limits.max_output_tokens;
+    let model = Api::new(max_output_tokens)?;
+    let router = Rc::new(Router::new(models::list(&config), max_output_tokens));
     let (desk, orders) = Desk::new();
     let (told, reports) = unbounded_channel();
     let operator = Operator {
         model: model.clone(),
+        router: router.clone(),
         memory: Memory::open(&config.db_path)?,
         browser: Box::new(browser::Chromium),
         limits: config.limits.clone(),
@@ -56,9 +63,9 @@ async fn main() -> Result<()> {
     };
     let harness = Harness {
         model,
+        router,
         tasks: Tasks::open(&config.db_path, &config.utc_offset)?,
         memory,
-        model_name: config.model,
         utc_offset: config.utc_offset,
         system_prompt: config.system_prompt,
         trusted: config.trusted_numbers,

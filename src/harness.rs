@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -10,8 +11,9 @@ use crate::config::Limits;
 use crate::contacts::{Contacts, Person, without_ninth_digit};
 use crate::desk::{Desk, Order, Report, State};
 use crate::inbox::Incoming;
-use crate::llm::{self, Found, Model, Reply, ToolCall};
+use crate::llm::{Found, Model, Reply, Request, ToolCall};
 use crate::memory::{Fact, Memory, Message};
+use crate::router::{MODEL_NAME, NoAnswer, Router, Work};
 use crate::tasks::{Tasks, unix_now};
 use crate::tools::{self, Kit};
 use crate::web;
@@ -49,6 +51,12 @@ Signs in to the site that is open. Only when I ask for it. Then erase it from ou
 
 /accounts
 Sites I can sign in to. To sign out of one: /accounts signout school
+
+/model
+The AI models for our conversation. To change: /model qwen
+
+/effort
+How much the model thinks before answering. To change: /effort high
 
 /instinct task
 Sends the task to Instinct. Example: /instinct order a pizza
@@ -146,6 +154,10 @@ pub enum Command {
     Login(String),
     /// See or sign out of accounts. Holds what came after the command.
     Accounts(String),
+    /// See or choose the model of the conversation. Holds what came after the command.
+    Model(String),
+    /// See or choose how much it thinks. Holds what came after the command.
+    Effort(String),
     /// A task for Instinct.
     Instinct(String),
 }
@@ -168,6 +180,8 @@ impl Command {
             "/memory" => Some(Self::Memory(rest.into())),
             "/tasks" => Some(Self::Tasks(rest.into())),
             "/accounts" => Some(Self::Accounts(rest.into())),
+            "/model" => Some(Self::Model(rest.into())),
+            "/effort" => Some(Self::Effort(rest.into())),
             "/instinct" => Some(Self::Instinct(rest.into())),
             _ => None,
         }
@@ -177,6 +191,7 @@ impl Command {
 /// Joins memory and model. Knows nothing about terminal or WhatsApp.
 pub struct Harness<M: Model> {
     pub model: M,
+    pub router: Rc<Router>,
     pub memory: Memory,
     pub tasks: Tasks,
     pub contacts: Arc<Contacts>,
@@ -188,8 +203,6 @@ pub struct Harness<M: Model> {
     /// Local time of the morning summary. None turns it off.
     pub summary_time: Option<String>,
     pub system_prompt: String,
-    /// Told to the model, which does not know its own name.
-    pub model_name: String,
     pub utc_offset: String,
     /// Phones of contacts who may use Instinct.
     pub trusted: Vec<String>,
@@ -240,6 +253,27 @@ impl<M: Model> Harness<M> {
         if *person != Person::Owner {
             return answer;
         }
+        let answer = self.with_preview(answer)?;
+        // Said by the program: the model does not know, and the conversation does not keep it.
+        Ok(match self.router.take_notices() {
+            Some(notices) if answer.is_empty() => notices,
+            Some(notices) => format!("{notices}\n\n{answer}"),
+            None => answer,
+        })
+    }
+
+    /// Adds what the owner has to confirm, if anything.
+    fn with_preview(&mut self, answer: Result<String>) -> Result<String> {
+        let answer = match answer {
+            Err(error) if error.is::<NoAnswer>() => {
+                self.tasks.drop_proposal()?;
+                let text = "I could not answer:";
+                return Ok(format!(
+                    "{text} {error}.\n\nTry again in a little while, or see /model."
+                ));
+            }
+            answer => answer,
+        };
         let Some((task, None)) = self.tasks.proposal()? else {
             return answer;
         };
@@ -542,6 +576,8 @@ impl<M: Model> Harness<M> {
             Some(Command::Tasks(rest)) => return self.tasks_command(&rest),
             Some(Command::Login(rest)) => return self.login(&rest),
             Some(Command::Accounts(rest)) => return self.accounts_command(&rest).await,
+            Some(Command::Model(rest)) => return self.router.model_command(&self.memory, &rest),
+            Some(Command::Effort(rest)) => return self.router.effort_command(&self.memory, &rest),
             Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
             Some(Command::Help) => {
                 let help = self.help(person);
@@ -691,17 +727,18 @@ impl<M: Model> Harness<M> {
         may_call: bool,
     ) -> Result<Option<Reply>> {
         let budget = self.budget(person);
-        let (model, memory) = (&self.model, &self.memory);
-        llm::ask(
-            model,
-            memory,
-            &self.limits,
-            budget,
+        let request = Request {
             messages,
             tools,
             may_call,
-        )
-        .await
+        };
+        let work = match person {
+            Person::Owner => Work::Conversation,
+            Person::Contact { .. } => Work::Contact,
+        };
+        let (model, memory) = (&self.model, &self.memory);
+        let reply = self.router.ask(model, memory, work, budget, &request);
+        Ok(reply.await?.map(|(reply, _)| reply))
     }
 
     /// Reads links with our own browser. A call with no memory, history or tools reads the
@@ -859,10 +896,11 @@ impl<M: Model> Harness<M> {
         }
 
         searches.count += 1;
+        let searcher = self.router.searcher()?;
         let booking = self.memory.reserve(web::RESERVE_USD)?;
         let now = self.memory.local_time(&self.utc_offset)?;
         let request = web::messages(&asked.question, &links, &now);
-        let mut found = match self.model.search(&request).await {
+        let mut found = match self.model.search(searcher, &request).await {
             Ok(found) => found,
             Err(error) => {
                 eprintln!("search failed: {error:#}");
@@ -871,7 +909,7 @@ impl<M: Model> Harness<M> {
                     .into());
             }
         };
-        let cost = self.limits.cost(found.input_tokens, found.output_tokens);
+        let cost = searcher.cost(found.input_tokens, found.output_tokens);
         self.memory
             .settle(booking, found.input_tokens, found.output_tokens, cost)?;
         let unread = links.iter().any(|link| !web::was_opened(&found, link));
@@ -1042,7 +1080,7 @@ impl<M: Model> Harness<M> {
         let now = self.memory.local_time(&self.utc_offset)?;
         let mut text = format!(
             "{}\n\nYou run on the model {}. It is now {now} where your owner lives.",
-            self.system_prompt, self.model_name
+            self.system_prompt, MODEL_NAME
         );
         text += "\n\nYou are a WhatsApp bot that reads and writes text only. You cannot see images, \
                  audio or files, or open the phone or its address book. Never claim otherwise. Messages may take some seconds to be \
@@ -1066,6 +1104,8 @@ impl<M: Model> Harness<M> {
                      /login <user> <password> - signs in to the site that is open, only after the \
                      program asks for it\n\
                      /accounts - lists the sites you can sign in to, and how to sign out of one\n\
+                     /model <name> - lists the AI models you can run on, or changes to one\n\
+                     /effort <level> - shows or changes how much you think before answering\n\
                      /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
                      its replies back here\n\
                      There are no other commands. You also answer the contacts saved on the bot's phone, \
@@ -1183,8 +1223,7 @@ fn describe(fact: &Fact) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
-    use std::collections::VecDeque;
-    use std::rc::Rc;
+    use std::collections::{HashMap, VecDeque};
     use std::time::Duration;
 
     use anyhow::Context;
@@ -1195,7 +1234,10 @@ pub(crate) mod tests {
     use crate::browser::{Action, Page, Session};
     use crate::contacts::tests::contact;
     use crate::inbox::tests::TempDb;
+    use crate::llm::Failure;
     use crate::memory::NewFact;
+    use crate::models::Spec;
+    use crate::models::tests::fakes;
     use crate::tools::tests::call;
 
     /// The one contact who may use Instinct.
@@ -1327,6 +1369,14 @@ pub(crate) mod tests {
         /// The tools it was offered in each call.
         pub tools: RefCell<Vec<Value>>,
         pub fail: bool,
+        /// Models that do not answer, and why.
+        pub down: RefCell<HashMap<&'static str, Failure>>,
+        /// How many answers these models give before they stop.
+        pub fails_after: RefCell<HashMap<&'static str, usize>>,
+        /// The model, its effort and the longest wait of each call.
+        pub used: RefCell<Vec<&'static str>>,
+        pub efforts: RefCell<Vec<String>>,
+        pub waits: RefCell<Vec<Duration>>,
         /// Fails once this many calls were made.
         pub fail_after: Option<usize>,
         pub input_tokens: Option<u32>,
@@ -1343,11 +1393,9 @@ pub(crate) mod tests {
     }
 
     impl Model for FakeModel {
-        async fn search(&self, messages: &[Message]) -> Result<Found> {
+        async fn search(&self, _: &Spec, messages: &[Message]) -> Result<Found, Failure> {
             self.searches.borrow_mut().push(messages.to_vec());
-            let Some(text) = self.found else {
-                bail!("fake failure");
-            };
+            let text = self.found.ok_or(Failure::Status(500))?;
             Ok(Found {
                 text: text.into(),
                 sources: vec!["https://a.com/1".into()],
@@ -1359,17 +1407,27 @@ pub(crate) mod tests {
 
         async fn complete(
             &self,
-            messages: &[Message],
-            tools: &Value,
-            may_call: bool,
-        ) -> Result<Reply> {
-            self.calls.borrow_mut().push(messages.to_vec());
-            self.tools.borrow_mut().push(tools.clone());
+            model: &Spec,
+            effort: &str,
+            request: &Request<'_>,
+            wait: Duration,
+        ) -> Result<Reply, Failure> {
+            self.used.borrow_mut().push(model.name);
+            self.efforts.borrow_mut().push(effort.into());
+            self.waits.borrow_mut().push(wait);
+            self.calls.borrow_mut().push(request.messages.to_vec());
+            self.tools.borrow_mut().push(request.tools.clone());
+            if let Some(why) = self.down.borrow().get(model.name) {
+                return Err(*why);
+            }
+            if let Some(left) = self.fails_after.borrow_mut().get_mut(model.name) {
+                *left = left.checked_sub(1).ok_or(Failure::Status(503))?;
+            }
             let made = self.calls.borrow().len();
             if self.fail || self.fail_after.is_some_and(|most| made > most) {
-                bail!("fake failure");
+                return Err(Failure::Status(500));
             }
-            let asked = may_call.then(|| self.asks.borrow_mut().pop_front());
+            let asked = request.may_call.then(|| self.asks.borrow_mut().pop_front());
             let (text, tool_calls) = match asked.flatten() {
                 Some(call) => {
                     let mut asks = self.asks.borrow_mut();
@@ -1392,6 +1450,8 @@ pub(crate) mod tests {
     pub fn harness(path: &str, model: FakeModel, daily_budget_usd: f64) -> Harness<FakeModel> {
         Harness {
             model,
+            // Only the paid one. Tests that need more put them in.
+            router: Rc::new(Router::new(fakes().drain(..1).collect(), 100)),
             memory: Memory::open(path).unwrap(),
             tasks: Tasks::open(path, "-03:00").unwrap(),
             contacts: Arc::new(Contacts::open(path).unwrap()),
@@ -1400,15 +1460,12 @@ pub(crate) mod tests {
             browser: Box::new(FakeBrowser::default()),
             desk: Desk::new().0,
             system_prompt: "system prompt".into(),
-            model_name: "fake-model".into(),
             utc_offset: "-03:00".into(),
             trusted: vec![TRUSTED.into()],
             limits: Limits {
                 history_messages: 4,
                 max_output_tokens: 100,
                 daily_budget_usd,
-                input_price: 1.0,
-                output_price: 2.0,
             },
         }
     }
@@ -1476,6 +1533,8 @@ pub(crate) mod tests {
             "/login",
             "/accounts",
             "/instinct",
+            "/model",
+            "/effort",
         ] {
             assert!(listed.contains(&command), "{command}");
         }
@@ -1540,7 +1599,7 @@ pub(crate) mod tests {
         let (date, _) = today.rsplit_once(' ').unwrap();
         let calls = h.model.calls.borrow();
         let text = &calls[0][0].content;
-        for part in ["system prompt", "fake-model", date] {
+        for part in ["system prompt", "fake-deepseek", date] {
             assert!(text.contains(part), "{part} not in {text}");
         }
         assert!(!text.contains("saved contacts"));
@@ -2206,6 +2265,92 @@ pub(crate) mod tests {
         }
     }
 
+    /// With the free models too.
+    fn with_all(asks: &[ToolCall]) -> Harness<FakeModel> {
+        let mut h = harness(":memory:", asking(asks), 1.0);
+        h.router = Rc::new(Router::new(fakes(), 100));
+        h
+    }
+
+    #[tokio::test]
+    async fn the_owner_changes_the_model_and_reads_what_happened_to_it() {
+        let mut h = with_all(&[]);
+        h.handle(&Person::Owner, "/Model qwen").await.unwrap();
+        h.handle(&Person::Owner, "/effort high").await.unwrap();
+        assert!(h.model.calls.borrow().is_empty());
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        assert_eq!(h.model.efforts.take(), ["high"]);
+
+        h.model
+            .down
+            .borrow_mut()
+            .insert("qwen", Failure::Status(503));
+        let answer = h.handle(&Person::Owner, "hi").await.unwrap();
+        assert_eq!(
+            answer,
+            "qwen is not answering (error 503). I am using super for now.\n\nanswer 3"
+        );
+        // The program said it, not the model.
+        assert!(!h.memory.everything().contains("503"));
+    }
+
+    #[tokio::test]
+    async fn contacts_cannot_change_the_model_nor_reach_the_free_ones() {
+        let mut h = with_all(&[]);
+        h.handle(&Person::Owner, "/model qwen").await.unwrap();
+        let ana = contact(TRUSTED, "Ana");
+        for command in ["/model super", "/effort off"] {
+            let answer = h.handle(&ana, command).await.unwrap();
+            assert!(answer.contains("Only my owner"), "{answer}");
+        }
+        h.handle(&ana, "hi").await.unwrap();
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        assert_eq!(h.model.used.take(), ["deepseek", "qwen"]);
+        h.model
+            .down
+            .borrow_mut()
+            .insert("deepseek", Failure::Status(503));
+        assert!(h.handle(&ana, "hi").await.is_err());
+        assert_eq!(h.model.used.take(), ["deepseek"]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_ran_does_not_run_again_with_another_model() {
+        let mut h = with_all(&[]);
+        let soon = h.tasks.local(unix_now().unwrap() + 3600).unwrap();
+        let ask = json!({ "text": "call the bank", "when": soon });
+        h.model.asks.borrow_mut().push_back(call("remind_me", ask));
+        h.handle(&Person::Owner, "/model qwen").await.unwrap();
+        h.model.fails_after.borrow_mut().insert("qwen", 1);
+        let answer = h.handle(&Person::Owner, "remind me").await.unwrap();
+        assert!(answer.contains("I am using super"), "{answer}");
+        assert_eq!(h.model.used.take(), ["qwen", "qwen", "super"]);
+        assert_eq!(h.tasks.active().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn with_every_model_down_the_owner_reads_each_code() {
+        let mut h = with_all(&[]);
+        for (name, code) in [
+            ("deepseek", 402),
+            ("super", 503),
+            ("qwen", 500),
+            ("inkling", 429),
+        ] {
+            h.model
+                .down
+                .borrow_mut()
+                .insert(name, Failure::Status(code));
+        }
+        h.handle(&Person::Owner, "hi").await.unwrap();
+        let answer = h.handle(&Person::Owner, "hi").await.unwrap();
+        for part in ["deepseek (error 402)", "super (error 503)", "/model"] {
+            assert!(answer.contains(part), "{answer}");
+        }
+        let list = h.handle(&Person::Owner, "/model").await.unwrap();
+        assert!(list.contains("not answering (error 402)"), "{list}");
+    }
+
     #[tokio::test]
     async fn over_budget_never_calls_the_model() {
         let mut h = harness(":memory:", FakeModel::default(), 0.000_001);
@@ -2236,7 +2381,8 @@ pub(crate) mod tests {
             },
             1.0,
         );
-        assert!(h.handle(&Person::Owner, "hi").await.is_err());
+        let answer = h.handle(&Person::Owner, "hi").await.unwrap();
+        assert!(answer.contains("error 500"), "{answer}");
         assert!(h.memory.spent_today().unwrap() > 0.000_1);
         assert!(h.memory.recent(&Person::Owner, 10).unwrap().is_empty());
     }

@@ -28,6 +28,10 @@ text_of() { as bot sh /ask "$@"; }
 shows() { grep -q "$2" <<<"$(text_of "$1")"; }
 bot_pid() { inside pgrep -u bot -x assistant; }
 
+browser_has_keys() {
+  as browser sh -c 'cat $(pgrep -u browser "socat|agent|chrom" | sed "s|.*|/proc/&/environ|") 2>/dev/null | grep -q made-up-key'
+}
+
 vault_key=$(printf 'ab%.0s' {1..32})
 password=made-up-Pass-9
 
@@ -52,7 +56,7 @@ site=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" \
   --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
-  --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
+  --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
   --entrypoint sh "$image" -c "printf '#!/bin/sh\nexec /usr/local/bin/smokescreen \"\$@\" --allow-address $site:80\n' > /usr/local/sbin/smokescreen
     chmod 755 /usr/local/sbin/smokescreen; exec start terminal" >/dev/null
 sleep 3
@@ -60,6 +64,8 @@ sleep 3
 bot=$(bot_pid)
 check "the bot runs as its own user" test -n "$bot"
 check "no program keeps a privilege" test -z "$(inside sh -c 'grep -h CapEff $(ps -eo user,pid --no-headers | awk "\$1 != \"root\" {print \"/proc/\" \$2 \"/status\"}") | grep -v 0000000000000000')"
+# Before the first page, what read the accounts is still there.
+check "nor does any have the keys at the start" not browser_has_keys
 check "reads a page made by javascript" shows http://site/page "written by javascript"
 
 check "reads a text that comes later" shows http://site/late "written later"
@@ -79,7 +85,7 @@ sleep 2
 check "nothing stays open afterwards" not inside pgrep -u browser "agent-browser|chrom"
 check "the browser cannot read the bot'\''s data" not as browser ls /data
 check "the browser cannot read the bot'\''s keys" not as browser cat "/proc/$bot/environ"
-check "no program of the browser has the keys" not as browser sh -c 'cat $(pgrep -u browser "socat|agent|chrom" | sed "s|.*|/proc/&/environ|") 2>/dev/null | grep -q made-up-key'
+check "no program of the browser has the keys" not browser_has_keys
 # Adds an account: <name> <address>
 add() { printf 'joe\n%s\n' "$password" | docker exec -i "$name" account add "$1" "$2"; }
 vault=/home/browser/.agent-browser

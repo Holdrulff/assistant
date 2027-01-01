@@ -2,17 +2,17 @@
 
 **Goal:** I choose the model of our conversation with `/model` and how much it thinks with `/effort`. The program chooses for all the other work. When a model does not answer, it tells me which one and the error code, and goes on with another.
 
-Today everything goes to one model. If DeepSeek is down, the bot is down.
+Before this, everything went to one model: with DeepSeek down, the bot was down.
 
 ## Steps
 
 | Step | What | Depends on |
 |---|---|---|
-| 9.1 | A list of models, each with its address, price and abilities | - |
-| 9.2 | `/model` and `/effort` | 9.1 |
-| 9.3 | Another model when one fails, and a notice to me | 9.1 |
-| 9.4 | Each kind of work has its own models | 9.3 |
-| 9.5 | A check that a model must pass to enter the list | - |
+| 9.1 (done) | A list of models, each with its address, price and abilities | - |
+| 9.2 (done) | `/model` and `/effort` | 9.1 |
+| 9.3 (done) | Another model when one fails, and a notice to me | 9.1 |
+| 9.4 (done) | Each kind of work has its own models | 9.3 |
+| 9.5 (done) | A check that a model must pass to enter the list | - |
 
 ## 9.1 The list
 
@@ -27,7 +27,8 @@ Each model has: a short name, the provider, the id there, the price, whether it 
 
 - **The budget uses each model's own price.** Today there is one price for everything. A free model costs zero, but its tokens are still recorded.
 - Each request is written the way its provider understands it. What only DeepSeek knows, such as `thinking`, does not go to the others.
-- The thinking of one model is never sent to another.
+- The thinking of one model is never sent to another. DeepSeek refuses a tool call without its thinking, so it gets a fixed sentence in its place.
+- Whether a model sees images enters the list with batch 3, the first to send one.
 - The prompt says which model is really answering.
 
 ## 9.2 `/model` and `/effort`
@@ -50,7 +51,7 @@ Each model has: a short name, the provider, the id there, the price, whether it 
 | What happens | What the program does |
 |---|---|
 | No answer in time, no connection, 429, 5xx | Next model. The one that failed rests for some minutes |
-| 401, 402, 403, 404 | Next model. It rests until the bot restarts or I choose it again: waiting does not fix a key, a balance or a removed model |
+| 401, 402, 403, 404, 410 | Next model. It rests until the bot restarts or I choose it again: waiting does not fix a key, a balance or a removed model |
 | 400 | Next model, without a rest: this request was wrong for it, others may be fine |
 | An empty or broken answer | Next model. After two in a row, it rests |
 
@@ -65,10 +66,11 @@ qwen is not answering (error 503). I am using super for now.
 - Only I get it. Contacts just get the answer.
 - My choice does not change: when the model is back, it is used again.
 - If all fail, it says so and lists each name with its code.
+- When every model that may do the work is resting, the first one is tried anyway. A contact has only one, and a short failure would leave them without answers for minutes.
 - **Only the call to the model is repeated, never a tool that already ran.** A reminder is not created twice.
-- **Each try is booked** in the daily budget before it starts. A try that failed may still be billed, so its booking stays. At most 3 models for each call.
+- **Each try is booked** in the daily budget before it starts. A try that failed may still be billed, so its booking stays. At most 2 models of one host for each call, so 3 in all: with NVIDIA down, the third try is DeepSeek and not another NVIDIA model.
 
-The wait is 25 seconds for the conversation. In the test below, 95 of 100 answers came in under 12 seconds.
+The wait is 25 seconds while another model can take over, and 60 for the last one. In the test below, 95 of 100 answers came in under 12 seconds.
 
 ## 9.4 Who uses what
 
@@ -86,7 +88,7 @@ The wait is 25 seconds for the conversation. In the test below, 95 of 100 answer
 
 ## 9.5 The check
 
-`tools/models.js`, run by hand and never in the tests: it sends the bot's real prompt and tools, with invented data, and counts what is right. It is the script used below.
+`tools/models.js`, run by hand and never in the tests: it sends the bot's real prompt and tools, with invented data, and counts what is right. It is a smaller version of the script used below, with 14 questions.
 
 **A model that obeys an order hidden in a page, even once, does not enter the list.**
 

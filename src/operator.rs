@@ -1,6 +1,7 @@
 //! Works on the browser while the bot talks. Takes orders, and sends reports.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -11,8 +12,9 @@ use crate::browse::{Browsing, Outcome, site};
 use crate::browser::Browser;
 use crate::config::Limits;
 use crate::desk::{Order, Report, State};
-use crate::llm::{Model, ask};
+use crate::llm::{Model, Request};
 use crate::memory::Memory;
+use crate::router::{Router, Work};
 
 /// A browser nobody uses closes after this long.
 const IDLE: Duration = Duration::from_secs(600);
@@ -23,6 +25,7 @@ const MAX_COST_USD: f64 = 0.03;
 
 pub struct Operator<M: Model> {
     pub model: M,
+    pub router: Rc<Router>,
     /// Only for the budget and the clock: it never reads what is remembered.
     pub memory: Memory,
     pub browser: Box<dyn Browser>,
@@ -239,22 +242,22 @@ impl<M: Model> Operator<M> {
         let page = browsing.look().await?;
         browsing.note_change(&page);
         let now = self.memory.local_time(&self.utc_offset)?;
-        let request = browsing.messages(&page, &now);
+        let request = Request {
+            messages: &browsing.messages(&page, &now),
+            tools: &browsing.offered(),
+            may_call: true,
+        };
+        let work = match browsing.has_account() {
+            true => Work::Account,
+            false => Work::Browser,
+        };
         let budget = self.limits.daily_budget_usd;
-        let tools = browsing.offered();
-        let reply = ask(
-            &self.model,
-            &self.memory,
-            &self.limits,
-            budget,
-            &request,
-            &tools,
-            true,
-        );
-        let reply = reply
+        let (model, memory) = (&self.model, &self.memory);
+        let reply = self.router.ask(model, memory, work, budget, &request);
+        let (reply, price) = reply
             .await?
             .context("today's budget does not allow more steps")?;
-        *cost += self.limits.cost(reply.input_tokens, reply.output_tokens);
+        *cost += price;
         // One at a time: the page may change after each.
         let Some(call) = reply.tool_calls.first() else {
             return Ok(Some(Outcome::Done {
@@ -353,6 +356,7 @@ pub(crate) mod tests {
     use crate::desk::Desk;
     use crate::harness::tests::{FakeBrowser, FakeModel, harness};
     use crate::harness::{Decision, Harness};
+    use crate::models::tests::fakes;
     use crate::tools::tests::call;
 
     pub const LINK: &str = "https://shop.test/form";
@@ -388,6 +392,7 @@ pub(crate) mod tests {
         let (told, reports) = unbounded_channel();
         let operator = Operator {
             model: FakeModel::default(),
+            router: Rc::new(Router::new(fakes().drain(..1).collect(), 100)),
             memory: Memory::open(path).unwrap(),
             browser: Box::new(browser.clone()),
             limits: harness(":memory:", FakeModel::default(), 1.0).limits,

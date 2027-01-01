@@ -407,6 +407,11 @@ impl Browsing {
         site(self.seen.as_ref().map_or(&self.start, |page| &page.url))
     }
 
+    /// Whether an account was ever part of this, also when its use ended or was refused.
+    pub fn has_account(&self) -> bool {
+        !self.sites.is_empty()
+    }
+
     /// A new request has its own limits.
     pub fn renew(&mut self) {
         self.actions = 0;
@@ -1138,6 +1143,7 @@ mod tests {
     use crate::contacts::Person;
     use crate::contacts::tests::contact;
     use crate::harness::tests::{FakeBrowser, FakeModel};
+    use crate::models::tests::fakes;
     use crate::operator::tests::{LINK, Site, form, on_form};
 
     fn fill() -> (&'static str, Value) {
@@ -1541,6 +1547,31 @@ mod tests {
         site.says("no").await;
         assert!(site.browser.acts.borrow().is_empty());
         assert!(site.open.is_none() && site.state() == State::Closed);
+    }
+
+    #[tokio::test]
+    async fn a_page_of_an_account_goes_only_to_deepseek() {
+        let all = || std::rc::Rc::new(crate::router::Router::new(fakes(), 100));
+        let (mut site, _) = on_form(&[finish()]).await;
+        site.op.router = all();
+        site.op.model.used.take();
+        site.bot(TOOL, json!({ "task": "go on" }));
+        site.says("go on").await;
+        assert_eq!(site.op.model.used.take(), ["super"]);
+
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.op.router = all();
+        site.finishes();
+        site.says("yes").await;
+        assert_eq!(site.op.model.used.take(), ["deepseek"]);
+
+        // Not even when it is down, nor after the owner changes what they want.
+        let down = crate::llm::Failure::Status(503);
+        site.op.model.down.borrow_mut().insert("deepseek", down);
+        site.bot(TOOL, json!({ "task": "go on" }));
+        let told = site.says("go on").await;
+        assert!(told.contains("deepseek (error 503)"), "{told}");
+        assert_eq!(site.op.model.used.take(), ["deepseek"]);
     }
 
     #[tokio::test]
