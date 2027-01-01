@@ -309,7 +309,10 @@ impl<M: Model> Harness<M> {
     /// Whether this message stops the browser.
     pub fn is_stop(&self, text: &str) -> bool {
         let words = ["stop", "para", "pare", "parar", "cancel", "cancela"];
-        self.desk.state == State::Working && words.contains(&one_word(text).as_str())
+        let works = !matches!(self.desk.state, State::Closed | State::Open);
+        // A message to someone else may be waiting too, and then it means that one.
+        let free = self.tasks.proposal().is_ok_and(|task| task.is_none());
+        works && free && words.contains(&one_word(text).as_str())
     }
 
     /// Passes the password on. It was already erased from everywhere else.

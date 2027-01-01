@@ -301,7 +301,10 @@ impl<M: Model> Operator<M> {
     fn stop(&self, open: &mut Option<Browsing>) {
         match open {
             Some(browsing) => {
-                browsing.stopped();
+                if browsing.stopped() {
+                    *open = None;
+                    return self.stop(open);
+                }
                 let text = format!("Stopped. {} is still open.", browsing.site());
                 self.report(State::Open, browsing.site(), text, None);
             }

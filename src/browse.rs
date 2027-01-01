@@ -423,20 +423,26 @@ impl Browsing {
 
     /// Returns whether there is nothing left to do here.
     pub fn refused(&mut self) -> bool {
-        let waiting = std::mem::replace(&mut self.waiting, Waiting::Nothing);
         self.log
             .push("The person did not agree, so it was NOT done".into());
+        self.drop_question()
+    }
+
+    /// Returns whether there is nothing left to do here.
+    pub fn stopped(&mut self) -> bool {
+        self.log.push("The person told you to stop".into());
+        self.drop_question()
+    }
+
+    /// An account they did not agree to is not used.
+    fn drop_question(&mut self) -> bool {
+        let waiting = std::mem::replace(&mut self.waiting, Waiting::Nothing);
         if !matches!(waiting, Waiting::Account) {
             return false;
         }
         self.account = None;
         self.first_page = None;
         self.seen.is_none()
-    }
-
-    pub fn stopped(&mut self) {
-        self.waiting = Waiting::Nothing;
-        self.log.push("The person told you to stop".into());
     }
 
     pub fn did(&mut self, what: &str) {
@@ -1192,6 +1198,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_works_while_it_waits_for_the_owner() {
+        let (click, _) = on_form(&[click()]).await;
+        let (login, _) = at_login(FakeBrowser::default()).await;
+        for mut site in [click, waiting_for_code().await, login] {
+            let before = site.h.model.calls.borrow().len();
+            let told = site.says("Stop!").await;
+            assert!(told.starts_with("Stopped."), "{told}");
+            // No model is asked, and the page is there for something else.
+            assert_eq!(site.h.model.calls.borrow().len(), before);
+            assert_eq!(site.state(), State::Open);
+        }
+
+        // An account nobody agreed to is not used afterwards.
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.says("para").await;
+        assert!(site.open.is_none() && site.state() == State::Closed);
+
+        // A message to someone else waits too, and that is what it cancels.
+        let (mut site, _) = at_login(FakeBrowser::default()).await;
+        site.h.contacts.save("a", "1", "Ana").unwrap();
+        site.bot("send_message", json!({ "to": "Ana", "text": "hi" }));
+        site.says("say hi to Ana").await;
+        assert!(site.says("cancela").await.contains("Not sent to Ana"));
+        assert_eq!(site.state(), State::Login);
+    }
+
+    #[tokio::test]
     async fn a_page_that_changed_asks_again() {
         let changes: [fn(&mut Page); 3] = [
             |page| page.url = "https://shop.test/pay".into(),
@@ -1705,6 +1738,7 @@ mod tests {
         site.then(code().0, code().1);
         let told = site.says(&format!("/Login joe {PASSWORD}")).await;
         assert!(told.contains("asks for a code"), "{told}");
+        assert!(!told.contains("I did not do it"), "{told}");
         assert_eq!(
             site.did(&format!("Login(school, {SIGN_IN}, joe, {PASSWORD})")),
             1
