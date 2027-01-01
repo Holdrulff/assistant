@@ -128,5 +128,5 @@ docker stop "$name-stop" >/dev/null
 check "the bot closes by itself when it is told to stop" grep -q "^Shutting down" <<<"$(docker logs "$name-stop" 2>&1)"
 check "and without an error" test "$(docker inspect -f '{{.State.ExitCode}}' "$name-stop")" = 0
 
-[ "$failed" = 0 ] || docker logs "$name" 2>&1 | tail -20
+[ "$failed" = 0 ] || for log in "$name" "$name-stop"; do docker logs "$log" 2>&1 | tail -20; done
 exit "$failed"
