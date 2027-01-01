@@ -27,6 +27,46 @@ const SUMMARY_WINDOW: i64 = 2 * 60 * 60;
 /// Seconds a proposal waits for a "yes".
 const PATIENCE: i64 = 10 * 60;
 
+/// Written here and not by the model, so it is free and always right.
+const HELP: &str = "\
+*Commands*, each as a message of its own:
+
+/cost
+What was spent today.
+
+/forget
+Erases our conversation for good. What I know about you stays.
+
+/memory
+What I know about you. To erase one: /memory forget 12. To erase everything: /memory forget all
+
+/tasks
+Reminders and messages still to be sent. To cancel one: /tasks cancel 3
+
+/login user password
+Signs in to the site that is open. Only when I ask for it. Then erase it from our chat.
+
+/accounts
+Sites I can sign in to. To sign out of one: /accounts signout school
+
+/instinct task
+Sends the task to Instinct. Example: /instinct order a pizza
+
+/help
+This list.
+
+*Without a command*
+- yes (or sim): confirms what I asked. Anything else does not.
+- stop (or para): stops the browser.
+- For everything else, just write. Example: remind me tomorrow at 9 to call the bank";
+
+const HELP_TRUSTED: &str = "\
+/instinct task
+Sends the task to Instinct, another AI assistant, and brings the reply here. My owner sees both. \
+Example: /instinct find a dentist nearby
+
+For everything else, just write to me.";
+
 const LOGIN: &str = "/login";
 
 /// Most reminders in each prompt.
@@ -83,6 +123,7 @@ pub enum Decision {
 pub enum Command {
     /// A real command, from someone who may not use it.
     Denied,
+    Help,
     Cost,
     Forget,
     /// See or erase what the bot knows. Holds what came after the command.
@@ -109,6 +150,7 @@ impl Command {
             return Some(Self::Login(if alone { rest.into() } else { String::new() }));
         }
         match word.to_lowercase().as_str() {
+            "/help" | "/commands" => Some(Self::Help),
             "/cost" if rest.is_empty() => Some(Self::Cost),
             "/forget" if rest.is_empty() => Some(Self::Forget),
             "/memory" => Some(Self::Memory(rest.into())),
@@ -147,10 +189,21 @@ impl<M: Model> Harness<M> {
     pub fn command(&self, person: &Person, text: &str) -> Option<Command> {
         let command = Command::parse(text)?;
         let allowed = match command {
+            Command::Help => true,
             Command::Instinct(_) => *person == Person::Owner || self.trusts(person),
             _ => *person == Person::Owner,
         };
         Some(if allowed { command } else { Command::Denied })
+    }
+
+    fn help(&self, person: &Person) -> &'static str {
+        if *person == Person::Owner {
+            HELP
+        } else if self.trusts(person) {
+            HELP_TRUSTED
+        } else {
+            "You need no commands: just write to me."
+        }
     }
 
     /// By number: anyone can write that they are someone's wife.
@@ -456,6 +509,7 @@ impl<M: Model> Harness<M> {
             Some(Command::Login(rest)) => return self.login(&rest),
             Some(Command::Accounts(rest)) => return self.accounts_command(&rest).await,
             Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
+            Some(Command::Help) => return Ok(self.help(person).into()),
             Some(Command::Denied) => return Ok("Only my owner can use that command.".into()),
             None => {}
         }
@@ -903,6 +957,7 @@ impl<M: Model> Harness<M> {
         if *person == Person::Owner {
             text += "\n\nYour owner can send these commands, each as a message of its own. The program \
                      around you runs them, not you:\n\
+                     /help - explains all the commands\n\
                      /cost - shows today's spending\n\
                      /forget - erases this conversation for good\n\
                      /memory - lists the facts you know about them, and how to erase one or all\n\
@@ -1223,6 +1278,39 @@ pub(crate) mod tests {
                 output_price: 2.0,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn help_shows_each_person_what_they_can_use() {
+        let mut h = harness(":memory:", FakeModel::default(), 1.0);
+        let help = h.handle(&Person::Owner, "/help").await.unwrap();
+        assert_eq!(h.handle(&Person::Owner, "/Commands").await.unwrap(), help);
+        // Every line with a command is about one that exists, and none is missing.
+        let listed: Vec<_> = help
+            .split_whitespace()
+            .filter(|word| word.starts_with('/'))
+            .collect();
+        for command in &listed {
+            assert!(Command::parse(command).is_some(), "{command}");
+        }
+        for command in [
+            "/help",
+            "/cost",
+            "/forget",
+            "/memory",
+            "/tasks",
+            "/login",
+            "/accounts",
+            "/instinct",
+        ] {
+            assert!(listed.contains(&command), "{command}");
+        }
+
+        let wife = h.handle(&contact(TRUSTED, "Bia"), "/help").await.unwrap();
+        assert!(wife.contains("/instinct") && !wife.contains("/memory"));
+        let other = h.handle(&contact("1", "Ana"), "/help").await.unwrap();
+        assert!(!other.contains('/'), "{other}");
+        assert!(h.model.calls.borrow().is_empty());
     }
 
     #[tokio::test]

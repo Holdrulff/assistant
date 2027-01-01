@@ -115,10 +115,11 @@ Everything after the user's name is the password. The program takes this message
 
 ### Commands
 
-Only you can use them, and only as a message of their own. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
+Only you can use them, and only as a message of their own. Anyone can send `/help`, and it shows what that person can use. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
 
 | Command | Does |
 |---|---|
+| `/help` or `/commands` | Explains the commands, with examples. Costs nothing |
 | `/cost` | Shows what was spent today |
 | `/forget` | Erases your conversation with the bot, but not the facts (this cannot be undone) |
 | `/memory` | Lists the facts the bot knows about you |
