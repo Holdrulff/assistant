@@ -1,3 +1,4 @@
+mod browser;
 mod config;
 mod contacts;
 mod harness;
@@ -42,6 +43,7 @@ async fn main() -> Result<()> {
         utc_offset: config.utc_offset,
         system_prompt: config.system_prompt,
         trusted: config.trusted_numbers,
+        browser: Box::new(browser::Chromium),
         contacts: Arc::new(Contacts::open(&config.db_path)?),
         owner_name: config.owner_name,
         summary_time: config.summary_time,

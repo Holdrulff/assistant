@@ -25,4 +25,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - run: docker build .
+      # Ubuntu forbids what Chromium's sandbox needs, also inside containers.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: docker build -t assistant .
+      - run: bash container/test/check.sh assistant

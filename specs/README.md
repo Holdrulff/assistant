@@ -10,6 +10,7 @@ What comes after memory. Each batch has its own spec, and nothing is built befor
 | [4. Calendar and email](batch-4-google.md) | "What do I have today?", new events, email drafts | Google Cloud project | The "yes" of 1, the reader of 2 |
 | [5. GitHub and code](batch-5-code.md) | It fixes something and opens a pull request | GitHub token, second container | The "yes" of 1 |
 | [6. Instagram](batch-6-instagram.md) | Not defined yet | Meta app, professional account | A purpose |
+| [7. A browser](batch-7-browser.md) | It reads pages DeepSeek cannot open, acts on sites and signs in to my accounts | None | The reader of 2, the "yes" of 1 |
 
 **Why this order:** batch 1 builds the "yes" that everything with an outside effect needs. Batch 2 builds the safe way of reading what strangers wrote. The later ones reuse both. The most private data and the most powerful tools come last.
 

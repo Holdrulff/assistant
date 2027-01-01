@@ -1,0 +1,29 @@
+#!/bin/sh
+# Locks the "browser" user in and starts what it needs. Runs as root; any error here leaves
+# the browser off.
+set -e
+
+browser=$(id -u browser)
+for table in iptables ip6tables; do
+  # The proxy, and Chromium's own control port.
+  $table -A OUTPUT -m owner --uid-owner "$browser" -o lo -p tcp --dport 4750 -j ACCEPT
+  $table -A OUTPUT -m owner --uid-owner "$browser" -o lo -p tcp --dport 32768:60999 -j ACCEPT
+  $table -A OUTPUT -m owner --uid-owner "$browser" -o lo -m conntrack --ctstate ESTABLISHED -j ACCEPT
+  $table -A OUTPUT -m owner --uid-owner "$browser" -j REJECT
+done
+
+# Refuses private addresses, after resolving the name.
+as-user proxy env -i PATH="$PATH" smokescreen --listen-ip 127.0.0.1 >/dev/null 2>&1 &
+
+rm -rf /run/browser
+mkdir -m 0750 /run/browser
+chown browser:bot /run/browser
+# The folder lets in only these two users, so the socket itself can be open.
+as-user browser env -i PATH="$PATH" HOME=/home/browser \
+  AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium-sandboxed \
+  AGENT_BROWSER_PROXY=http://127.0.0.1:4750 \
+  AGENT_BROWSER_PROXY_BYPASS='<-loopback>' \
+  AGENT_BROWSER_IDLE_TIMEOUT_MS=60000 \
+  AGENT_BROWSER_MAX_OUTPUT=8000 \
+  AGENT_BROWSER_NO_WEBMCP=1 \
+  socat UNIX-LISTEN:/run/browser/mcp.sock,fork,max-children=1,mode=0666 EXEC:browser-session &

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs a program as another user, with no privileges and no way to get them back.
+user=$1
+shift
+exec setpriv --reuid="$user" --regid="$user" --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all "$@"

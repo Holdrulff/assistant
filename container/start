@@ -1,0 +1,3 @@
+#!/bin/sh
+start-browser || echo "The browser did not start: the bot runs without it." >&2
+exec as-user bot assistant "$@"

@@ -1,0 +1,20 @@
+#!/bin/sh
+# A tiny web site for the tests: answers one request from stdin.
+read -r _ path _
+page() {
+  printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n%s' "$1"
+}
+go() {
+  printf 'HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+}
+case $path in
+  /page) page '<title>Test</title><script>document.write("written by " + "javascript")</script>' ;;
+  /secret) page 'the secret of the house' ;;
+  /to-secret) go http://site:81/secret ;;
+  /to-proxy) go http://127.0.0.1:4750/ ;;
+  /to-file) go file:///etc/passwd ;;
+  /stuck) sleep 60 ;;
+  /loop) page '<script>while (true) {}</script>' ;;
+  /memory) page '<script>const all = []; while (true) all.push(new Uint8Array(5e7).fill(1))</script>' ;;
+  *) page 'nothing here' ;;
+esac

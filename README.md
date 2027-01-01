@@ -70,6 +70,8 @@ Ask about today's world, or send a link. The addresses it used come under the an
 
 The pages are read by a separate call that has no memory, no conversation and no tools. So an order hidden in a page has nothing to steal. After reading the internet, the bot can only save or erase facts in your next message, and it only opens links that you wrote.
 
+When DeepSeek cannot open a link **you** sent, the bot opens it in a browser of its own, inside the container. Nothing to set up. That browser runs as another user, which cannot read the bot's data or keys and cannot reach your PC or home network. It keeps no cookies, and gives up on pages that ask to log in or to prove you are not a robot. Rebuild the image once a month, to update Chromium: `docker compose build --pull --no-cache`, then `docker compose up -d`.
+
 ### Commands
 
 Only you can use them, and only as a message of their own. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
@@ -121,6 +123,13 @@ No key and no cost, with a fake model and server. GitHub runs the same on every 
 docker build --target test --progress plain .
 ```
 
+The walls around the browser have a check of their own, in a throwaway container without internet:
+
+```powershell
+docker build -t assistant .
+bash container/test/check.sh assistant
+```
+
 ## Pull requests
 
 `main` only changes through a pull request. On each one, a NVIDIA model reads the diff and the source, checks its own report in a second pass, and leaves a comment (`.github/review.sh`). It needs the `NVIDIA_API_KEY` secret, can be wrong, and does not block the merge.
@@ -144,6 +153,8 @@ docker build --target test --progress plain .
 | `src/tasks.rs` | Reminders and messages for later, and what waits for a "yes" |
 | `src/tools.rs` | What the model may ask the program to do |
 | `src/web.rs` | The internet: which links may be opened, and which sources to show |
+| `src/browser.rs` | Opens a page in our own browser and takes its text |
+| `container/` | Starts the container, and the walls around the browser |
 | `src/config.rs` | Reads the settings from the environment |
 
 Tests are at the end of each file. The memory tests are in `harness.rs`, which uses it for real.
@@ -167,7 +178,9 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 - To change your time zone, set `UTC_OFFSET` in `.env` (default `-03:00`). It has no daylight saving time.
 - Text messages only. Audio, images and files are ignored, except from Instinct: you get their text and a notice to open the chat on the bot's phone.
-- DeepSeek can refuse to open some sites, such as social networks. The bot then says it could not read the page.
+- Some sites refuse robots, such as Reddit and Mercado Livre. The bot then says it could not read the page.
+- A site that your PC blocks, for example in the `hosts` file, stays blocked for the bot's browser.
+- The image only works on x86-64 computers.
 - The model may write something about you in a search. It is told not to, but the code cannot check it.
 - The model sees the last 12 messages. Older ones stay in the database, but it does not read them.
 - It does not come back by itself when the PC restarts: run `docker compose up -d`.

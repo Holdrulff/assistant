@@ -4,9 +4,10 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::browser::Browser;
 use crate::config::Limits;
 use crate::contacts::{Contacts, Person, without_ninth_digit};
-use crate::llm::{Model, ToolCall};
+use crate::llm::{Found, Model, Reply, ToolCall};
 use crate::memory::{Fact, Memory, Message};
 use crate::tasks::{Tasks, unix_now};
 use crate::tools::{self, Kit};
@@ -92,6 +93,7 @@ pub struct Harness<M: Model> {
     pub memory: Memory,
     pub tasks: Tasks,
     pub contacts: Arc<Contacts>,
+    pub browser: Box<dyn Browser>,
     /// Opens the messages sent to contacts.
     pub owner_name: String,
     /// Local time of the morning summary. None turns it off.
@@ -259,21 +261,13 @@ impl<M: Model> Harness<M> {
         }
         let mut searches = Searches::default();
         for step in 1..=MAX_STEPS {
-            let worst = self.worst_case(&messages, &tools)?;
-            if self.memory.spent_today()? + worst > self.budget(person) {
+            let may_call = step < MAX_STEPS;
+            let Some(reply) = self.ask(person, &messages, &tools, may_call).await? else {
                 if *person != Person::Owner {
                     bail!("the part of today's budget open to contacts is over");
                 }
                 return Ok("I did not call the AI: it would go over today's budget.".into());
-            }
-
-            // Book first. If the call fails we may still be billed, so the booking stays.
-            let booking = self.memory.reserve(worst)?;
-            let may_call = step < MAX_STEPS;
-            let reply = self.model.complete(&messages, &tools, may_call).await?;
-            let cost = self.cost(reply.input_tokens, reply.output_tokens);
-            self.memory
-                .settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
+            };
 
             if reply.tool_calls.is_empty() {
                 // Without the addresses: seeing them, the model starts to write its own.
@@ -311,6 +305,54 @@ impl<M: Model> Harness<M> {
             messages.extend(results);
         }
         bail!("the model kept asking for tools instead of answering")
+    }
+
+    /// Calls the model, inside the budget. None means that there is no money for it.
+    async fn ask(
+        &self,
+        person: &Person,
+        messages: &[Message],
+        tools: &Value,
+        may_call: bool,
+    ) -> Result<Option<Reply>> {
+        let worst = self.worst_case(messages, tools)?;
+        if self.memory.spent_today()? + worst > self.budget(person) {
+            return Ok(None);
+        }
+        // Book first. If the call fails we may still be billed, so the booking stays.
+        let booking = self.memory.reserve(worst)?;
+        let reply = self.model.complete(messages, tools, may_call).await?;
+        let cost = self.cost(reply.input_tokens, reply.output_tokens);
+        self.memory
+            .settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
+        Ok(Some(reply))
+    }
+
+    /// Reads links with our own browser. A call with no memory, history or tools reads the
+    /// text, for the same reason as in a search. None when there is no
+    /// money to read it.
+    async fn read_pages(
+        &self,
+        person: &Person,
+        question: &str,
+        links: &[String],
+        now: &str,
+    ) -> Result<Option<Found>> {
+        let mut pages = Vec::new();
+        for link in links {
+            let address = web::page_address(link)?;
+            let text = self.browser.read(&address).await?;
+            pages.push((address, text));
+        }
+        let request = web::page_messages(question, &pages, now);
+        let reply = self.ask(person, &request, &Value::Null, false).await?;
+        Ok(reply.map(|reply| Found {
+            text: reply.text,
+            sources: Vec::new(),
+            opened: pages.into_iter().map(|(address, _)| address).collect(),
+            input_tokens: reply.input_tokens,
+            output_tokens: reply.output_tokens,
+        }))
     }
 
     fn run_tool(&mut self, person: &Person, call: &ToolCall) -> String {
@@ -358,7 +400,7 @@ impl<M: Model> Harness<M> {
         let booking = self.memory.reserve(web::RESERVE_USD)?;
         let now = self.memory.local_time(&self.utc_offset)?;
         let request = web::messages(&asked.question, &links, &now);
-        let found = match self.model.search(&request).await {
+        let mut found = match self.model.search(&request).await {
             Ok(found) => found,
             Err(error) => {
                 eprintln!("search failed: {error:#}");
@@ -370,6 +412,15 @@ impl<M: Model> Harness<M> {
         let cost = self.cost(found.input_tokens, found.output_tokens);
         self.memory
             .settle(booking, found.input_tokens, found.output_tokens, cost)?;
+        let unread = links.iter().any(|link| !web::was_opened(&found, link));
+        if unread && *person == Person::Owner && links.len() <= web::MAX_PAGES {
+            let read = self.read_pages(person, &asked.question, &links, &now);
+            match read.await {
+                Ok(Some(pages)) => found = pages,
+                Ok(None) => {}
+                Err(error) => eprintln!("our browser could not read it: {error:#}"),
+            }
+        }
         let (text, sources) = web::report(&found, &links);
         for source in sources {
             if !searches.sources.contains(&source) {
@@ -611,23 +662,42 @@ fn describe(fact: &Fact) -> String {
 pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
 
+    use anyhow::Context;
+    use async_trait::async_trait;
     use serde_json::json;
 
     use super::*;
     use crate::contacts::tests::contact;
     use crate::inbox::tests::TempDb;
-    use crate::llm::{Found, Reply};
     use crate::memory::NewFact;
     use crate::tools::tests::call;
 
     /// The one contact who may use Instinct.
     pub const TRUSTED: &str = "5511911110000";
 
+    /// Shows this text on every page. None fails.
+    #[derive(Clone, Default)]
+    pub struct FakeBrowser {
+        pub page: Option<&'static str>,
+        pub opened: Rc<RefCell<Vec<String>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl Browser for FakeBrowser {
+        async fn read(&self, url: &str) -> Result<String> {
+            self.opened.borrow_mut().push(url.into());
+            Ok(self.page.context("fake failure")?.into())
+        }
+    }
+
     /// Records what it was asked. Costs nothing.
     #[derive(Default)]
     pub struct FakeModel {
         pub calls: RefCell<Vec<Vec<Message>>>,
+        /// The tools it was offered in each call.
+        pub tools: RefCell<Vec<Value>>,
         pub fail: bool,
         /// Fails once this many calls were made.
         pub fail_after: Option<usize>,
@@ -638,6 +708,8 @@ pub(crate) mod tests {
         pub searches: RefCell<Vec<Vec<Message>>>,
         /// What the reader finds. None fails.
         pub found: Option<&'static str>,
+        /// Links the reader opened.
+        pub opens: Vec<String>,
     }
 
     impl Model for FakeModel {
@@ -649,8 +721,8 @@ pub(crate) mod tests {
             Ok(Found {
                 text: text.into(),
                 sources: vec!["https://a.com/1".into()],
-                opened: Vec::new(),
-                input_tokens: 1_000,
+                opened: self.opens.clone(),
+                input_tokens: self.input_tokens.unwrap_or(1_000),
                 output_tokens: 0,
             })
         }
@@ -658,17 +730,18 @@ pub(crate) mod tests {
         async fn complete(
             &self,
             messages: &[Message],
-            _tools: &Value,
+            tools: &Value,
             may_call: bool,
         ) -> Result<Reply> {
             self.calls.borrow_mut().push(messages.to_vec());
+            self.tools.borrow_mut().push(tools.clone());
             let made = self.calls.borrow().len();
             if self.fail || self.fail_after.is_some_and(|most| made > most) {
                 bail!("fake failure");
             }
-            let asked = self.asks.borrow_mut().pop_front();
-            let (text, tool_calls) = match asked {
-                Some(call) if may_call => (String::new(), vec![call]),
+            let asked = may_call.then(|| self.asks.borrow_mut().pop_front());
+            let (text, tool_calls) = match asked.flatten() {
+                Some(call) => (String::new(), vec![call]),
                 _ => (format!("answer {}", self.calls.borrow().len()), Vec::new()),
             };
             Ok(Reply {
@@ -689,6 +762,7 @@ pub(crate) mod tests {
             contacts: Arc::new(Contacts::open(path).unwrap()),
             owner_name: "Joe".into(),
             summary_time: None,
+            browser: Box::new(FakeBrowser::default()),
             system_prompt: "system prompt".into(),
             model_name: "fake-model".into(),
             utc_offset: "-03:00".into(),
@@ -1031,6 +1105,88 @@ pub(crate) mod tests {
         assert!(results[0].starts_with("Error"), "{results:?}");
         assert!(results[1].contains("could not be opened"), "{results:?}");
         assert_eq!(h.model.searches.borrow().len(), 1);
+    }
+
+    /// A harness whose model wants to read a link that the search service did not open.
+    fn unread(link: &str, page: Option<&'static str>) -> (Harness<FakeModel>, FakeBrowser) {
+        let mut h = online(&[searching(&format!("read {link}"))], 1.0);
+        let browser = FakeBrowser {
+            page,
+            ..Default::default()
+        };
+        h.browser = Box::new(browser.clone());
+        (h, browser)
+    }
+
+    #[tokio::test]
+    async fn our_browser_reads_what_the_search_service_could_not() {
+        let (mut h, browser) = unread("a.com/x", Some("Concert on Friday"));
+        remember(&mut h, &Person::Owner, "Has a dog named Rex");
+        let fact = call("remember", json!({ "kind": "profile", "text": "Owes Bob" }));
+        h.model.asks.borrow_mut().push_back(fact);
+        h.memory
+            .save_turn(&Person::Owner, "secret walrus", "ok")
+            .unwrap();
+        let answer = h.handle(&Person::Owner, "see a.com/x").await.unwrap();
+        assert_eq!(*browser.opened.borrow(), ["https://a.com/x"]);
+        assert_eq!(answer, "answer 4\n\n🔗 https://a.com/x");
+
+        // Call 2 is the one that reads the page: it knows nothing and can do nothing.
+        let calls = h.model.calls.borrow();
+        let reader = serde_json::to_string(&calls[1]).unwrap();
+        assert!(reader.contains("Concert on Friday") && reader.contains("read a.com/x"));
+        for private in ["Rex", "walrus", "system prompt"] {
+            assert!(!reader.contains(private), "{private}");
+        }
+        assert_eq!(h.model.tools.borrow()[1], Value::Null);
+        // What the page says cannot reach the memory.
+        assert_eq!(h.memory.facts(&Person::Owner).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn our_browser_stays_closed_when_it_is_not_needed() {
+        // The search service opened it.
+        let (mut h, browser) = unread("https://a.com/x", Some("page"));
+        h.model.opens = vec!["https://a.com/x".into()];
+        h.handle(&Person::Owner, "https://a.com/x").await.unwrap();
+        // Contacts do not have it.
+        h.model.opens.clear();
+        h.model
+            .asks
+            .borrow_mut()
+            .push_back(searching("read https://a.com/x"));
+        h.handle(&contact("1", "Ana"), "https://a.com/x")
+            .await
+            .unwrap();
+        assert!(results(&h)[0].contains("could not be opened"));
+        // Not a web page.
+        h.model
+            .asks
+            .borrow_mut()
+            .push_back(searching("read file:///etc/passwd"));
+        h.handle(&Person::Owner, "file:///etc/passwd")
+            .await
+            .unwrap();
+        assert!(results(&h)[0].contains("could not be opened"));
+        assert!(browser.opened.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_page_is_read_without_money_for_it() {
+        let (mut h, _browser) = unread("https://a.com/x", Some("page"));
+        // US$ 0.60 for the first call and for the search.
+        h.model.input_tokens = Some(600_000);
+        h.handle(&Person::Owner, "https://a.com/x").await.unwrap();
+        assert_eq!(h.model.calls.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_nobody_could_open_is_told() {
+        let (mut h, browser) = unread("https://a.com/x", None);
+        let answer = h.handle(&Person::Owner, "https://a.com/x").await.unwrap();
+        assert_eq!(answer, "answer 2");
+        assert_eq!(browser.opened.borrow().len(), 1);
+        assert!(results(&h)[0].contains("could not be opened"));
     }
 
     #[tokio::test]
