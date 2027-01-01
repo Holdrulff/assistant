@@ -80,7 +80,30 @@ Send a link and say what to do: "go to https://... and order 10 loaves in my nam
 - Following links and filling in fields do not ask, because nothing is sent yet. Some sites do send what you type at once.
 - If something is missing, it asks you. Never answer with a password or a code.
 - One task at a time: at most 15 actions, 2 minutes of work and US$ 0.03. It waits 10 minutes for you, and answers other people meanwhile. A restart drops it. You are told of both.
-- It cannot sign in, and is told never to buy or pay. Prices and sites can trick it, so the last word is your "yes".
+- It is told never to buy or pay. Prices and sites can trick it, so the last word is your "yes".
+
+### Your accounts on sites
+
+The bot can sign in to a site for you: "what are my grades on school?". **Start with an account you can afford to lose.** Sites can block robots, and what is on the page goes to DeepSeek.
+
+Accounts are added on the PC, never on WhatsApp. First make a key, and put it in `.env` as `VAULT_KEY`:
+
+    docker compose exec assistant account key
+    docker compose up -d
+
+Then add one. It asks for the user name and the password, and does not show the password:
+
+    docker compose exec assistant account add school https://school.example/login
+
+`account list` shows them, and `account remove school` erases one.
+
+- The password is kept encrypted, and only the browser's user reads it. The model, WhatsApp, the logs and the bot itself never see it. It is typed only on the site it was saved for.
+- **It signs in only after your "yes"**, and each button inside asks again. Inside an account it cannot open other sites or write on them.
+- If the site asks for a code, the bot asks you for it. Send only the code. It is typed once, erased, and never shown to a model. If you take more than 5 minutes, it is not used. **Send a code only when the message starts with 🔑 and you have just said "yes" to that account.**
+- If the site wants an approval on your phone, approve it and answer `ok`.
+- The session is kept, encrypted, so the next time usually needs no password or code. `/accounts signout school` forgets it.
+- Banks, email, gov.br and WhatsApp are refused: whoever has one of them can take the rest. The list is short, so do not add others like them.
+- Whoever holds your unlocked phone can use these accounts. Whoever controls your PC has the passwords.
 
 ### Commands
 
@@ -94,6 +117,8 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
 | `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
+| `/accounts` | Lists the sites it can sign in to |
+| `/accounts signout <name>` | Forgets a session. The password stays |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 
 `/instinct` needs Instinct's number in `INSTINCT_NUMBER` (`.env`), or a contact saved as "Instinct" on the bot's phone. The number is safer: WhatsApp shows a business's name even when it is not saved, and does not always send such contacts to linked devices. Its replies never reach our model, so the two assistants cannot talk to each other forever. Everything Instinct sends reaches you, also when you asked for nothing, such as scheduled tasks. To answer a question from it, use `/instinct` again. **Instinct can act for you, including paying**, and it acts on the account linked to the bot's number.

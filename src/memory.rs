@@ -172,3 +172,14 @@ impl Memory {
         Ok(())
     }
 }
+
+#[cfg(test)]
+impl Memory {
+    /// Every message and fact stored, to check that a secret is in none.
+    pub fn everything(&self) -> String {
+        let sql = "SELECT group_concat(text) FROM
+                   (SELECT content AS text FROM messages UNION ALL SELECT text FROM facts)";
+        let all: Option<String> = self.db.query_row(sql, [], |row| row.get(0)).unwrap();
+        all.unwrap_or_default()
+    }
+}

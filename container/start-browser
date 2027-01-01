@@ -18,6 +18,8 @@ as-user proxy env -i PATH="$PATH" smokescreen --listen-ip 127.0.0.1 >/dev/null 2
 rm -rf /run/browser
 mkdir -m 0750 /run/browser
 chown browser:bot /run/browser
+[ -z "${VAULT_KEY:-}" ] || account publish || echo "The accounts could not be read." >&2
+
 # The folder lets in only these two users, so the socket itself can be open.
 as-user browser env -i PATH="$PATH" HOME=/home/browser \
   AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium-sandboxed \
@@ -26,4 +28,6 @@ as-user browser env -i PATH="$PATH" HOME=/home/browser \
   AGENT_BROWSER_IDLE_TIMEOUT_MS=660000 \
   AGENT_BROWSER_MAX_OUTPUT=8000 \
   AGENT_BROWSER_NO_WEBMCP=1 \
+  AGENT_BROWSER_DEFAULT_TIMEOUT=8000 \
+  ${VAULT_KEY:+AGENT_BROWSER_ENCRYPTION_KEY="$VAULT_KEY"} \
   socat UNIX-LISTEN:/run/browser/mcp.sock,fork,max-children=1,mode=0666 EXEC:browser-session &

@@ -162,6 +162,13 @@ impl Inbox {
         Ok(())
     }
 
+    /// Erases a message that must not be kept, before it is used. It is not handled again.
+    pub fn erase(&self, id: &str) -> Result<()> {
+        let sql = "UPDATE inbox SET text = '', state = ?2 WHERE id = ?1";
+        self.db.execute(sql, [id, State::Completed.name()])?;
+        Ok(())
+    }
+
     pub fn set_state(&self, id: &str, state: State) -> Result<()> {
         self.db.execute(
             "UPDATE inbox SET state = ?2 WHERE id = ?1",

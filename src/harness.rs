@@ -4,8 +4,8 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::browse::{self, Browsing, Outcome};
-use crate::browser::Browser;
+use crate::browse::{self, Browsing, Outcome, may_have_code};
+use crate::browser::{Account, Browser};
 use crate::config::Limits;
 use crate::contacts::{Contacts, Person, without_ninth_digit};
 use crate::llm::{Found, Model, Reply, ToolCall};
@@ -34,6 +34,9 @@ const MEMORY_TOOLS: [&str; 3] = ["remember", "forget_fact", "cancel_task"];
 
 /// Each needs a "yes", which can only mean one thing at a time.
 const OUTSIDE_TOOLS: [&str; 2] = ["send_message", "ask_instinct"];
+const ASKS_OWNER: &str = "The browser stopped to ask your owner something. The program shows it \
+                          right after your answer, and you will not see the reply. Say in one \
+                          short sentence that it is waiting for them.";
 const ONE_AT_A_TIME: &str = "Error: only one thing at a time can wait for your owner.";
 
 /// The searches of one message.
@@ -47,7 +50,10 @@ struct Searches {
 #[derive(Deserialize)]
 struct Browse {
     task: String,
+    #[serde(default)]
     url: String,
+    #[serde(default)]
+    account: String,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +83,8 @@ pub enum Command {
     Memory(String),
     /// See or cancel reminders. Holds what came after the command.
     Tasks(String),
+    /// See or sign out of accounts. Holds what came after the command.
+    Accounts(String),
     /// A task for Instinct.
     Instinct(String),
 }
@@ -92,6 +100,7 @@ impl Command {
             "/forget" if rest.is_empty() => Some(Self::Forget),
             "/memory" => Some(Self::Memory(rest.into())),
             "/tasks" => Some(Self::Tasks(rest.into())),
+            "/accounts" => Some(Self::Accounts(rest.into())),
             "/instinct" => Some(Self::Instinct(rest.into())),
             _ => None,
         }
@@ -168,7 +177,7 @@ impl<M: Model> Harness<M> {
     pub async fn decide(&mut self, text: &str, arrived: i64) -> Result<Decision> {
         let answers = |browsing: &mut Browsing| browsing.shown.is_some_and(|at| arrived > at);
         if let Some(browsing) = self.browsing.take_if(answers) {
-            return self.go_on(browsing, text).await;
+            return self.go_on(browsing, text, arrived).await;
         }
         let Some((task, Some(shown))) = self.tasks.proposal()? else {
             return Ok(Decision::None);
@@ -197,12 +206,26 @@ impl<M: Model> Harness<M> {
     }
 
     /// Goes on with a task on a site after the owner's answer, or ends it.
-    async fn go_on(&mut self, mut browsing: Browsing, text: &str) -> Result<Decision> {
+    async fn go_on(
+        &mut self,
+        mut browsing: Browsing,
+        text: &str,
+        arrived: i64,
+    ) -> Result<Decision> {
         if let Some(notice) = browsing.notice.take() {
             self.tasks.cancel(notice)?;
         }
+        if browsing.waits_for_code()
+            && may_have_code(text)
+            && let Some(reason) = browsing.refuses_code(text, arrived)
+        {
+            // Answered here: a code must not reach a model.
+            let note = format!("I stopped the sign-in: {reason}. Nothing was typed.");
+            return Ok(Decision::Answer(note));
+        }
         let stops = match browsing.waits_for_yes() {
             true => !is_yes(text),
+            false if browsing.waits_for_code() => !may_have_code(text),
             false => is_no(text) || self.command(&Person::Owner, text).is_some(),
         };
         if stops {
@@ -211,6 +234,7 @@ impl<M: Model> Harness<M> {
         }
         let worked = match browsing.waits_for_yes() {
             true => browsing.confirmed().await,
+            false if browsing.waits_for_code() => browsing.type_code(text).await,
             false => {
                 browsing.answered(text);
                 Ok(())
@@ -257,6 +281,50 @@ impl<M: Model> Harness<M> {
     pub fn drop_expired(&mut self, now: i64) {
         self.browsing
             .take_if(|browsing| browsing.shown.is_some_and(|at| now >= at + PATIENCE));
+    }
+
+    /// Whether this message may be the code that a site sent the owner.
+    pub fn is_code(&self, text: &str) -> bool {
+        let waits = self.browsing.as_ref().is_some_and(Browsing::waits_for_code);
+        waits && may_have_code(text)
+    }
+
+    /// Without the list the bot still works, only without accounts.
+    fn accounts(&self) -> Vec<Account> {
+        self.browser.accounts().unwrap_or_else(|error| {
+            eprintln!("the accounts could not be read: {error:#}");
+            Vec::new()
+        })
+    }
+
+    async fn accounts_command(&self, rest: &str) -> Result<String> {
+        let accounts = self.accounts();
+        if let Some(name) = rest.strip_prefix("signout ") {
+            let wanted = |account: &&Account| account.name == name.trim().to_lowercase();
+            let Some(account) = accounts.iter().find(wanted) else {
+                return Ok("There is no account with that name. See /accounts.".into());
+            };
+            self.browser.sign_out(account).await?;
+            return Ok(format!(
+                "I forgot the session of {}. The password is still saved, and the site itself may \
+                 still count this session as open.",
+                account.name
+            ));
+        }
+        if !rest.is_empty() {
+            return Ok("Use /accounts or /accounts signout <name>.".into());
+        }
+        if accounts.is_empty() {
+            return Ok("No account was added. They are added on the PC, never here.".into());
+        }
+        let list: Vec<_> = accounts
+            .iter()
+            .map(|account| format!("- {}: {}", account.name, browse::site(&account.url)))
+            .collect();
+        Ok(format!(
+            "Accounts I can sign in to:\n{}\n\nTo sign out: /accounts signout <name>",
+            list.join("\n")
+        ))
     }
 
     /// Whether a "yes" would mean something now.
@@ -338,6 +406,7 @@ impl<M: Model> Harness<M> {
             }
             Some(Command::Memory(rest)) => return self.memory_command(person, &rest),
             Some(Command::Tasks(rest)) => return self.tasks_command(&rest),
+            Some(Command::Accounts(rest)) => return self.accounts_command(&rest).await,
             Some(Command::Instinct(_)) => return Ok("Instinct works only on WhatsApp.".into()),
             Some(Command::Denied) => return Ok("Only my owner can use that command.".into()),
             None => {}
@@ -352,7 +421,7 @@ impl<M: Model> Harness<M> {
         if let Some(tools) = tools.as_array_mut() {
             tools.push(web::definition());
             if *person == Person::Owner {
-                tools.push(browse::definition());
+                tools.push(browse::definition(&self.accounts()));
             }
         }
         let mut searches = Searches::default();
@@ -472,6 +541,9 @@ impl<M: Model> Harness<M> {
         };
         let theirs = messages.iter().filter(|message| message.role == "user");
         let written: Vec<_> = theirs.map(|message| message.content.as_str()).collect();
+        if !asked.account.is_empty() {
+            return self.browse_account(asked, &written).await;
+        }
         let address = web::check_links(&format!("{} {}", asked.url, asked.task), &written)
             .and_then(|_| web::page_address(&asked.url));
         let address = match address {
@@ -496,16 +568,47 @@ impl<M: Model> Harness<M> {
             }
             Ok((browsing, Outcome::Waits)) => {
                 self.browsing = Some(browsing);
-                "The browser stopped to ask your owner something. The program shows it right after \
-                 your answer, and you will not see the reply. Say in one short sentence that it is \
-                 waiting for them."
-                    .into()
+                ASKS_OWNER.into()
             }
             Err(error) => {
                 eprintln!("the task on the site failed: {error:#}");
                 format!("It did not work: {error:#}. Say so, without guessing.")
             }
         })
+    }
+
+    /// Only prepares it: the owner has to let the bot in first.
+    async fn browse_account(&mut self, asked: Browse, written: &[&str]) -> Result<String> {
+        let accounts = self.accounts();
+        let Some(account) = accounts.into_iter().find(|a| a.name == asked.account) else {
+            return Ok("Error: there is no account with that name.".into());
+        };
+        // The model may repeat the account's own address.
+        let first_page = Some(asked.url).filter(|url| !url.is_empty() && *url != account.url);
+        let links = format!(
+            "{} {}",
+            first_page.as_deref().unwrap_or_default(),
+            asked.task
+        );
+        if let Err(error) = web::check_links(&links, written) {
+            return Ok(format!("Error: {error}"));
+        }
+        if let Some(url) = &first_page
+            && !browse::belongs(&account, url)
+        {
+            return Ok("Error: that address is not on the account's site.".into());
+        }
+        let session = match self.browser.start().await {
+            Ok(session) => session,
+            Err(error) => return Ok(format!("It did not work: {error:#}. Say so.")),
+        };
+        self.browsing = Some(Browsing::in_account(
+            session,
+            &asked.task,
+            account,
+            first_page,
+        ));
+        Ok(ASKS_OWNER.into())
     }
 
     fn run_tool(&mut self, person: &Person, call: &ToolCall) -> String {
@@ -658,12 +761,13 @@ impl<M: Model> Harness<M> {
              Reminders can arrive a few minutes late.\n\n\
              With browse you can act on one site whose link your owner sent: click, and fill in \
              forms. It can also send them a picture of the site, the only picture you can send. \
-             The program asks them before each button. You cannot sign in to accounts, buy \
-             or pay.\n\n\
+             The program asks them before each button. You cannot buy or pay.\n\n\
              You can also prepare a message to someone saved on the bot's phone with send_message, \
              and a task for Instinct with ask_instinct, for now or for later. Only one can wait \
              at a time: if they want more, prepare the first and tell them to ask for the next \
-             after confirming it. You only prepare it: right after your answer, the program shows your owner exactly what \
+             after confirming it. To prepare it you must call the tool first, every time: \
+             without that call nothing exists, and saying it is ready would be false. You only \
+             prepare it: right after your answer, the program shows your owner exactly what \
              will be sent and waits for a yes, which you never see. So answer in one short \
              sentence, do not repeat the text, and never say that it was sent or scheduled. Right \
              now nothing is waiting for a yes. If they seem to confirm something, say that nothing \
@@ -720,11 +824,23 @@ impl<M: Model> Harness<M> {
                      /forget - erases this conversation for good\n\
                      /memory - lists the facts you know about them, and how to erase one or all\n\
                      /tasks - lists what is still to be sent, and how to cancel it\n\
+                     /accounts - lists the sites you can sign in to, and how to sign out of one\n\
                      /instinct <task> - sends the task to Instinct, another AI assistant, and brings \
                      its replies back here\n\
                      There are no other commands. You also answer the contacts saved on the bot's phone, \
                      each in a separate conversation that you cannot see from here.";
             text += &self.task_instructions()?;
+            text += match self.accounts().is_empty() {
+                true => {
+                    "\n\nYou cannot sign in to any account: none was added. They are added on your \
+                         owner's PC, as the README says, never here."
+                }
+                false => {
+                    "\n\nFor something inside one of your owner's accounts, use browse with the \
+                          account's name. The program signs in, and you never see the password. \
+                          Never ask for a password or a code."
+                }
+            };
         }
         if let Person::Contact { name, .. } = person {
             text += &format!(
@@ -851,6 +967,10 @@ pub(crate) mod tests {
         /// What an open browser shows.
         pub shows: Rc<RefCell<Page>>,
         pub acts: Rc<RefCell<Vec<String>>>,
+        pub accounts: Vec<Account>,
+        /// The kept session is enough to get in.
+        pub signed_in: bool,
+        pub password: bool,
     }
 
     #[async_trait(?Send)]
@@ -867,6 +987,34 @@ pub(crate) mod tests {
         async fn picture(&self) -> Result<Vec<u8>> {
             Ok(b"picture".into())
         }
+
+        async fn sign_in(&self, account: &Account) -> Result<bool> {
+            self.acts
+                .borrow_mut()
+                .push(format!("SignIn({})", account.name));
+            Ok(!self.signed_in)
+        }
+
+        async fn keep(&self, account: &Account) -> Result<()> {
+            self.acts
+                .borrow_mut()
+                .push(format!("Keep({})", account.name));
+            Ok(())
+        }
+
+        async fn type_code(&self, element: &str, code: &str) -> Result<()> {
+            self.acts
+                .borrow_mut()
+                .push(format!("Code({element}, {code})"));
+            let mut page = self.shows.borrow_mut();
+            page.text += &format!(" you typed {code}");
+            page.url += &format!("?code={code}");
+            Ok(())
+        }
+
+        async fn shows_password(&self) -> Result<bool> {
+            Ok(self.password)
+        }
     }
 
     #[async_trait(?Send)]
@@ -878,6 +1026,17 @@ pub(crate) mod tests {
 
         async fn start(&self) -> Result<Box<dyn Session>> {
             Ok(Box::new(self.clone()))
+        }
+
+        fn accounts(&self) -> Result<Vec<Account>> {
+            Ok(self.accounts.clone())
+        }
+
+        async fn sign_out(&self, account: &Account) -> Result<()> {
+            self.acts
+                .borrow_mut()
+                .push(format!("SignOut({})", account.name));
+            Ok(())
         }
     }
 

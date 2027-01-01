@@ -233,8 +233,9 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if let Some(index) = batch.iter().position(command) {
             batch.truncate(index.max(1));
         }
-        // So is a "yes", when something waits for it.
-        if first.person == Person::Owner && is_yes(&first.text) && self.harness.waits_for_yes()? {
+        // So is a "yes" or a code, when something waits for it.
+        let yes = is_yes(&first.text) && self.harness.waits_for_yes()?;
+        if first.person == Person::Owner && (yes || self.harness.is_code(&first.text)) {
             batch.truncate(1);
         }
         Ok(batch)
@@ -251,7 +252,13 @@ impl<M: Model, C: Channel> Worker<M, C> {
         }
         let arrived = self.inbox.arrived_at(&first.id)?;
         let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
-        let note = match self.harness.decide(&texts.join("\n"), arrived).await? {
+        let text = texts.join("\n");
+        if self.harness.is_code(&text) {
+            for message in batch {
+                self.inbox.erase(&message.id)?;
+            }
+        }
+        let note = match self.harness.decide(&text, arrived).await? {
             Decision::Answer(text) => return Ok(vec![(first.chat.clone(), text)]),
             Decision::Cancelled(note) => note,
             Decision::None => return self.answer_message(first, batch).await,
@@ -858,6 +865,48 @@ mod tests {
         says(&mut w, Person::Owner, "owner", "yes").await;
         assert_eq!(browser.acts.borrow()[1], "Click(\"e4\")");
         assert_eq!(sent(&w).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_code_is_erased_from_the_inbox() {
+        use serde_json::json;
+        let mut w = ready_worker(FakeChannel::default()).await;
+        let browser = crate::harness::tests::FakeBrowser {
+            accounts: vec![crate::browser::Account {
+                name: "school".into(),
+                url: "https://school.test/login".into(),
+            }],
+            ..Default::default()
+        };
+        *browser.shows.borrow_mut() = crate::browser::Page {
+            url: "https://school.test/code".into(),
+            elements: "- textbox \"Code\" [ref=e1]".into(),
+            text: String::new(),
+        };
+        w.harness.browser = Box::new(browser.clone());
+        let ask = |w: &Worker<FakeModel, FakeChannel>, tool, asked| {
+            let ask = call(tool, asked);
+            w.harness.model.asks.borrow_mut().push_back(ask);
+        };
+        let earlier = |w: &mut Worker<FakeModel, FakeChannel>| {
+            w.harness.browsing.as_mut().unwrap().shown = Some(unix_now().unwrap() - 5);
+        };
+        ask(
+            &w,
+            "browse",
+            json!({ "task": "grades", "account": "school" }),
+        );
+        says(&mut w, Person::Owner, "owner", "my grades").await;
+        earlier(&mut w);
+        ask(&w, "code", json!({ "element": "e1" }));
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        earlier(&mut w);
+        ask(&w, "finish", json!({ "text": "All good" }));
+        says(&mut w, Person::Owner, "owner", "482913").await;
+        assert!(browser.acts.borrow().contains(&"Code(e1, 482913)".into()));
+        assert_eq!(w.inbox.text("owner 482913"), "");
+        assert_eq!(w.inbox.state("owner 482913"), "completed");
+        assert!(sent(&w).last().unwrap().1.contains("All good"));
     }
 
     #[tokio::test(start_paused = true)]

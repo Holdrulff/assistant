@@ -28,6 +28,9 @@ text_of() { as bot sh /ask "$@"; }
 shows() { grep -q "$2" <<<"$(text_of "$1")"; }
 bot_pid() { inside pgrep -u bot -x assistant; }
 
+vault_key=$(printf 'ab%.0s' {1..32})
+password=made-up-Pass-9
+
 docker network create --internal "$name" >/dev/null
 docker run -d --name "$name-site" --network "$name" --network-alias site \
   -v "$here/site:/site:ro" --entrypoint sh "$image" -c \
@@ -38,7 +41,7 @@ site=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" \
   --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add NET_ADMIN --cap-add CHOWN \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
-  --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key \
+  --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
   --entrypoint sh "$image" -c "printf '#!/bin/sh\nexec /usr/local/bin/smokescreen \"\$@\" --allow-address $site:80\n' > /usr/local/sbin/smokescreen
     chmod 755 /usr/local/sbin/smokescreen; exec start terminal" >/dev/null
 sleep 3
@@ -64,6 +67,26 @@ check "nothing stays open afterwards" not inside pgrep -u browser "agent-browser
 check "the browser cannot read the bot'\''s data" not as browser ls /data
 check "the browser cannot read the bot'\''s keys" not as browser cat "/proc/$bot/environ"
 check "no program of the browser has the keys" not as browser sh -c 'cat $(pgrep -u browser "socat|agent|chrom" | sed "s|.*|/proc/&/environ|") 2>/dev/null | grep -q made-up-key'
+# Adds an account: <name> <address>
+add() { printf 'joe\n%s\n' "$password" | docker exec -i "$name" account add "$1" "$2"; }
+vault=/home/browser/.agent-browser
+check "an account is saved" add school http://site/login
+check "the bot sees its name" as bot grep -q '"school"' /run/browser/accounts
+check "its password is nowhere on disk in plain text" not as browser grep -rq "$password" "$vault" /tmp /run/browser
+check "nor in the container's output" not grep -q "$password" <<<"$(docker logs "$name" 2>&1)"
+check "the bot cannot read the vault" not as bot ls "$vault"
+check "the bot does not have its key" not as bot grep -qz VAULT_KEY "/proc/$bot/environ"
+check "a bank is refused" not add bank https://www.itau.com.br/login
+check "also with another port and capitals" not add bank https://LOGIN.Gov.BR:443/x
+check "and with a false address in front" not add bank https://school.example@itau.com.br/
+check "http is refused" not add shop http://shop.example/login
+check "a name cannot be a path" not add ../school https://shop.example/login
+check "only the account that was accepted is there" test "$(inside account list | grep -c joe)" = 1
+check "a new key has the right size" test "$(inside account key | tr -d '\n' | wc -c)" = 64
+check "no key, no accounts" not docker exec -e VAULT_KEY= "$name" account list
+check "an account is removed" inside account remove school
+check "and the bot no longer sees it" not as bot grep -q '"school"' /run/browser/accounts
+
 check "the browser cannot go online without the proxy" not as browser socat -T 2 - "TCP:$site:80,connect-timeout=3"
 check "the bot can" as bot socat -T 2 - "TCP:$site:80,connect-timeout=3"
 check "a private address is refused" not shows http://site:81/secret "secret of the house"

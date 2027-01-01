@@ -3,7 +3,7 @@
 # one is stuck: kill it. This also throws away its cookies.
 pkill -KILL -u browser 'agent-browser|chrom'
 rm -rf /tmp/browser ~/.agent-browser/tmp && mkdir -m 0700 /tmp/browser
-TMPDIR=/tmp/browser agent-browser mcp
+TMPDIR=/tmp/browser agent-browser mcp --tools core,state
 # Nobody is using it any more. The pictures go too.
 pkill -KILL -u browser 'agent-browser|chrom'
 rm -rf /tmp/browser ~/.agent-browser/tmp

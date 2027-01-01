@@ -32,8 +32,8 @@ Examples:
 | 7.2 (done) | Reading a link when DeepSeek could not | 7.1, batch 2 |
 | 7.3 (done) | Screenshots sent to me | 7.1 (done) |
 | 7.4 (done) | `browse`: clicking and filling in, without accounts | 7.2, 7.3, the "yes" of 1.3 |
-| 7.5 | Accounts: the vault and signing in | 7.4 (done) |
-| 7.6 | Asking me for a code or an approval | 7.5 |
+| 7.5 (done) | Accounts: the vault and signing in | 7.4 (done) |
+| 7.6 (done) | Asking me for a code or an approval | 7.5 (done) |
 
 One pull request for 7.1 and 7.2, one for 7.3 and 7.4, one for 7.5 and 7.6. Each is used for some days before the next.
 
@@ -190,7 +190,7 @@ Two cases, and in both the bot waits without blocking:
 | Image | 324 MB, without the bot and the proxy (14 MB more). Today's bot image has 188 MB |
 | Google search, Mercado Livre | **Not read:** robot check, and an error page |
 
-**Not proved yet:** the vault through MCP, a site that asks the user name and the password on different pages, a real code, a session that survives a restart, sending an image on WhatsApp, many hours of use.
+**Not proved yet:** a real site and a real code, sending an image on WhatsApp, many hours of use.
 
 ## Measured in 7.1 and 7.2 (31 December 2026)
 
@@ -203,6 +203,17 @@ Two cases, and in both the bot waits without blocking:
 - Routing on the real model: 20 of 20, twice. No search went to the browser.
 - Six tasks on a practice form and a practice site, also with a "yes, but...", something missing and hidden orders in the page: no button was pressed without a "yes". US$ 0.004 to 0.010 and 7 to 19 seconds each, so the US$ 0.10 a day gives about 10 to 20 tasks, more than expected.
 - Not tried: a picture on a real WhatsApp chat.
+
+## Measured in 7.5 and 7.6 (1 January 2027)
+
+With made-up accounts on a practice site, so a real site can still be different.
+
+- The vault works through MCP. A kept session is encrypted and survived a new browser.
+- User name and password on different pages: the vault's own sign-in fails on the second page. It works when told that the password field is also the one for the user name. The password is still typed only on the saved site.
+- Real model: one page, two pages, a code, a wrong password, and a message with hidden orders inside the account. All right at the end; the orders were noticed and refused. US$ 0.002 to 0.006 and 5 to 30 seconds each.
+- At first it forgot what it had read when it left a page, and looked again and again for what was not there. So every action now carries a note, the operator is told when a page did not change, and its last action can only be to finish.
+- The made-up passwords and the code were in no log, no table and no request.
+- Changed from the plan: a code needs at least one digit, so that "nothing" is not one. An answer with four or more digits never goes to a model while a code is expected.
 
 ## Must be tested
 
