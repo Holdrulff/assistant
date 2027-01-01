@@ -33,6 +33,8 @@ pub trait Browser {
     async fn start(&self) -> Result<Box<dyn Session>>;
     /// The accounts it can sign in to.
     fn accounts(&self) -> Result<Vec<Account>>;
+    /// Whether passwords can be kept.
+    fn has_vault(&self) -> bool;
     /// Forgets that it is signed in. The password stays in the vault.
     async fn sign_out(&self, account: &Account) -> Result<()>;
 }
@@ -55,6 +57,11 @@ pub trait Session {
     /// Opens the account with the session that was kept, or with the password. Returns whether
     /// the password was needed.
     async fn sign_in(&self, account: &Account) -> Result<bool>;
+    /// Saves the password in the vault and signs in on the page that is open. If the site refuses
+    /// it, it is not kept.
+    async fn first_sign_in(&self, account: &Account, user: &str, password: &str) -> Result<()>;
+    /// Erases the password.
+    async fn forget(&self, account: &Account) -> Result<()>;
     /// Keeps the session, encrypted, for the next time.
     async fn keep(&self, account: &Account) -> Result<()>;
     /// Types it and presses Enter.
@@ -84,6 +91,9 @@ pub struct Page {
     pub text: String,
 }
 
+/// The list that `container/account` writes.
+const ACCOUNTS: &str = "/run/browser/accounts";
+
 pub struct Chromium;
 
 #[async_trait(?Send)]
@@ -107,8 +117,13 @@ impl Browser for Chromium {
         Ok(Box::new(OpenBrowser(in_time(start).await?)))
     }
 
+    fn has_vault(&self) -> bool {
+        // Only written when there is a key.
+        std::path::Path::new(ACCOUNTS).exists()
+    }
+
     fn accounts(&self) -> Result<Vec<Account>> {
-        match std::fs::read_to_string("/run/browser/accounts") {
+        match std::fs::read_to_string(ACCOUNTS) {
             Ok(list) => read_accounts(&list),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error.into()),
@@ -144,6 +159,44 @@ impl OpenBrowser {
             "false" => Ok(false),
             _ => bail!("the page could not be checked"),
         }
+    }
+
+    /// Types what the vault has on the page that is open. The vault checks that it is the right
+    /// site.
+    async fn enter_password(&self, account: &Account) -> Result<()> {
+        let login = json!({ "name": account.name, "noNavigate": true });
+        let login = in_time(call(&self.0, "agent_browser_auth_login", login)).await;
+        if let Err(error) = login {
+            if !error.to_string().contains("find the password field") {
+                return Err(error);
+            }
+            // The password is on a second page, after the user name.
+            self.press_enter().await?;
+            self.wait_for_password().await?;
+            let login = json!({
+                "name": account.name,
+                "noNavigate": true,
+                "extraArgs": ["--username-selector", "input[type=password]"],
+            });
+            in_time(call(&self.0, "agent_browser_auth_login", login)).await?;
+        }
+        self.act(Action::Wait).await?;
+        if self.asks(ASKS_PASSWORD).await? {
+            bail!("the site did not accept the sign-in. I will not try again by myself");
+        }
+        Ok(())
+    }
+
+    /// The second page can take a while to come in.
+    async fn wait_for_password(&self) -> Result<()> {
+        for _ in 0..5 {
+            if self.asks(ASKS_PASSWORD).await? {
+                return Ok(());
+            }
+            let wait = call(&self.0, "agent_browser_wait_ms", json!({ "ms": 1_500 }));
+            in_time(wait).await?;
+        }
+        bail!("the site took the user name but did not ask for the password")
     }
 
     async fn press_enter(&self) -> Result<()> {
@@ -223,26 +276,33 @@ impl Session for OpenBrowser {
             return Ok(false);
         }
 
-        let login = json!({ "name": account.name, "noNavigate": true });
-        let login = in_time(call(&self.0, "agent_browser_auth_login", login)).await;
-        if let Err(error) = login {
-            if !error.to_string().contains("find the password field") {
-                return Err(error);
-            }
-            // The password is on a second page, after the user name.
-            self.press_enter().await?;
-            let login = json!({
-                "name": account.name,
-                "noNavigate": true,
-                "extraArgs": ["--username-selector", "input[type=password]"],
-            });
-            in_time(call(&self.0, "agent_browser_auth_login", login)).await?;
-        }
-        self.act(Action::Wait).await?;
-        if self.asks(ASKS_PASSWORD).await? {
-            bail!("the site did not accept the sign-in. I will not try again by myself");
-        }
+        self.enter_password(account).await?;
         Ok(true)
+    }
+
+    async fn first_sign_in(&self, account: &Account, user: &str, password: &str) -> Result<()> {
+        let save = json!({
+            "name": account.name,
+            "url": account.url,
+            "username": user,
+            "password": password,
+        });
+        // The error could repeat the password.
+        let saved = in_time(call(&self.0, "agent_browser_auth_save", save)).await;
+        saved.map_err(|_| anyhow!("the account could not be saved"))?;
+        let Err(error) = self.enter_password(account).await else {
+            return Ok(());
+        };
+        if self.forget(account).await.is_err() {
+            eprintln!("the refused password of {} is still saved", account.name);
+        }
+        Err(error)
+    }
+
+    async fn forget(&self, account: &Account) -> Result<()> {
+        let name = json!({ "name": account.name });
+        let delete = call(&self.0, "agent_browser_auth_delete", name);
+        in_time(delete).await.map(|_| ())
     }
 
     async fn keep(&self, account: &Account) -> Result<()> {
@@ -264,8 +324,9 @@ impl Session for OpenBrowser {
 }
 
 // Fixed questions to the page. Nobody else chooses what runs in it.
-const ASKS_PASSWORD: &str =
-    "[...document.querySelectorAll('input[type=password]')].some(field => !!field.offsetParent)";
+// Some sites keep a hidden field for it on the page of the user name.
+const ASKS_PASSWORD: &str = "[...document.querySelectorAll('input[type=password]')].some(field => field.offsetWidth > 9 && \
+     field.checkVisibility({ opacityProperty: true, visibilityProperty: true }))";
 const SHOWS_PASSWORD: &str =
     "[...document.querySelectorAll('input[type=password]')].some(field => !!field.value)";
 
@@ -499,9 +560,19 @@ mod tests {
         assert!(!calls.iter().any(|call| call.contains("auth_login")));
     }
 
-    #[tokio::test]
-    async fn a_password_on_a_second_page_is_tried_after_enter() {
-        let (session, server) = open(|tool| match tool {
+    /// The vault finds no password on the page of the user name. Returns what was done next.
+    async fn on_a_second_page(answer: fn(&str) -> Option<Value>) -> Vec<String> {
+        let (session, server) = open(answer).await;
+        // This fake never finds it, so the second try fails too, and is the last.
+        assert!(session.sign_in(&account()).await.is_err());
+        drop(session);
+        let mut calls = server.await.unwrap();
+        let first = calls.iter().position(|call| call.contains("auth_login"));
+        calls.split_off(first.unwrap() + 1)
+    }
+
+    fn no_password_field(tool: &str, asks: &str) -> Option<Value> {
+        match tool {
             "agent_browser_get_url" => says("https://school.test/login"),
             "agent_browser_auth_login" => Some(json!({
                 "content": [{
@@ -510,18 +581,23 @@ mod tests {
                 }],
                 "isError": true,
             })),
-            _ => says("false"),
-        })
-        .await;
-        // This fake never finds it, so the second try fails too, and is the last.
-        assert!(session.sign_in(&account()).await.is_err());
-        drop(session);
-        let calls = server.await.unwrap();
-        let first = calls.iter().position(|call| call.contains("auth_login"));
-        let after = &calls[first.unwrap() + 1..];
+            _ => says(asks),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_on_a_second_page_is_tried_after_enter() {
+        let after = on_a_second_page(|tool| no_password_field(tool, "true")).await;
         assert!(after[0].contains("press") && after[0].contains("Enter"));
-        assert!(after[2].contains("auth_login") && after[2].contains("--username-selector"));
-        assert_eq!(after.len(), 3);
+        assert!(after[2].contains("eval"));
+        assert!(after[3].contains("auth_login") && after[3].contains("--username-selector"));
+        assert_eq!(after.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn without_a_second_page_no_password_is_typed() {
+        let after = on_a_second_page(|tool| no_password_field(tool, "false")).await;
+        assert!(after.len() > 6 && !after.iter().any(|call| call.contains("auth_login")));
     }
 
     #[tokio::test]

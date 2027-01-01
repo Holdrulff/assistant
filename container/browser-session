@@ -4,6 +4,11 @@
 pkill -KILL -u browser 'agent-browser|chrom'
 rm -rf /tmp/browser ~/.agent-browser/tmp && mkdir -m 0700 /tmp/browser
 TMPDIR=/tmp/browser agent-browser mcp --tools core,state
+# An account may have been added with /login. The bot reads only names and addresses.
+if [ -n "${AGENT_BROWSER_ENCRYPTION_KEY:-}" ]; then
+  agent-browser auth list --json >/run/browser/accounts.new &&
+    mv /run/browser/accounts.new /run/browser/accounts
+fi
 # Nobody is using it any more. The pictures go too.
 pkill -KILL -u browser 'agent-browser|chrom'
 rm -rf /tmp/browser ~/.agent-browser/tmp

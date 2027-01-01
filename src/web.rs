@@ -126,6 +126,30 @@ pub fn page_address(link: &str) -> Result<String> {
     Ok(url.into())
 }
 
+/// The home address of a site that the person only named. Has no room for private data, and after
+/// reading the internet it has to be one that the search found.
+pub fn home_address(asked: &str, read: bool, found: &[String]) -> Result<String> {
+    let url = page_address(asked)?;
+    let parsed = Url::parse(&url)?;
+    let host = parsed.domain().unwrap_or_default();
+    let bare = url == format!("https://{host}/") && host.contains('.') && host.len() <= 40;
+    if !bare {
+        bail!(
+            "the person did not write {asked}. Send only the home address of the site they named, \
+             like https://www.example.com, or ask them for the link"
+        );
+    }
+    let same = |source: &String| {
+        let source = Url::parse(source).ok();
+        let source = source.as_ref().and_then(Url::domain).unwrap_or_default();
+        source.trim_start_matches("www.") == host.trim_start_matches("www.")
+    };
+    if read && !found.iter().any(same) {
+        bail!("the search did not find {host}. Ask the person for the link");
+    }
+    Ok(url)
+}
+
 /// Everything the call that reads our browser's pages gets to know.
 pub fn page_messages(question: &str, pages: &[(String, String)], now: &str) -> Vec<Message> {
     let mut request = format!("Question: {question}");

@@ -18,6 +18,7 @@ use whatsapp_rust::wacore::types::message::MessageSource;
 use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePolicy, WAPatchName};
 
 use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
+use crate::desk::Report;
 use crate::harness::Harness;
 use crate::inbox::{Inbox, Incoming};
 use crate::instinct;
@@ -31,6 +32,7 @@ const MAX_PER_CONTACT: u32 = 20;
 /// Connects to WhatsApp and answers the owner and saved contacts until told to stop.
 pub async fn run(
     harness: Harness<impl Model>,
+    reports: mpsc::UnboundedReceiver<Report>,
     owner: Owner,
     instinct: Option<String>,
     db_path: &str,
@@ -84,6 +86,7 @@ pub async fn run(
         inbox: Inbox::open(db_path)?,
         channel: WhatsApp(bot.client()),
         pacer: Pacer::open(db_path, per_hour, per_day)?,
+        reports,
         failures: 0,
     };
 

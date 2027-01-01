@@ -2,11 +2,13 @@ mod browse;
 mod browser;
 mod config;
 mod contacts;
+mod desk;
 mod harness;
 mod inbox;
 mod instinct;
 mod llm;
 mod memory;
+mod operator;
 mod pacer;
 mod tasks;
 mod terminal;
@@ -15,16 +17,20 @@ mod web;
 mod whatsapp;
 mod worker;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use config::Config;
 use contacts::Contacts;
+use desk::Desk;
 use harness::Harness;
 use llm::DeepSeek;
 use memory::Memory;
+use operator::Operator;
 use tasks::Tasks;
+use tokio::sync::mpsc::unbounded_channel;
 use whatsapp::Owner;
 
 #[tokio::main]
@@ -36,8 +42,20 @@ async fn main() -> Result<()> {
     memory
         .local_time(&config.utc_offset)
         .context("invalid value in UTC_OFFSET, use something like -03:00")?;
+    let model = DeepSeek::new(&config)?;
+    let (desk, orders) = Desk::new();
+    let (told, reports) = unbounded_channel();
+    let operator = Operator {
+        model: model.clone(),
+        memory: Memory::open(&config.db_path)?,
+        browser: Box::new(browser::Chromium),
+        limits: config.limits.clone(),
+        utc_offset: config.utc_offset.clone(),
+        reports: told,
+        seen: Cell::new(0),
+    };
     let harness = Harness {
-        model: DeepSeek::new(&config)?,
+        model,
         tasks: Tasks::open(&config.db_path, &config.utc_offset)?,
         memory,
         model_name: config.model,
@@ -45,28 +63,35 @@ async fn main() -> Result<()> {
         system_prompt: config.system_prompt,
         trusted: config.trusted_numbers,
         browser: Box::new(browser::Chromium),
-        browsing: None,
-        picture: None,
+        desk,
         contacts: Arc::new(Contacts::open(&config.db_path)?),
         owner_name: config.owner_name,
         summary_time: config.summary_time,
         limits: config.limits,
     };
 
-    match std::env::args().nth(1).as_deref() {
-        None => {
-            let owner = Owner::parse(&config.owner_number)?;
-            whatsapp::run(
-                harness,
-                owner,
-                config.instinct_number,
-                &config.db_path,
-                &config.session_path,
-                config.sends,
-            )
-            .await
+    let talk = async {
+        match std::env::args().nth(1).as_deref() {
+            None => {
+                let owner = Owner::parse(&config.owner_number)?;
+                whatsapp::run(
+                    harness,
+                    reports,
+                    owner,
+                    config.instinct_number,
+                    &config.db_path,
+                    &config.session_path,
+                    config.sends,
+                )
+                .await
+            }
+            Some("terminal") => terminal::run(harness, reports).await,
+            Some(other) => bail!("unknown mode: {other}. Use nothing (WhatsApp) or \"terminal\""),
         }
-        Some("terminal") => terminal::run(harness).await,
-        Some(other) => bail!("unknown mode: {other}. Use nothing (WhatsApp) or \"terminal\""),
+    };
+    // Side by side on the same thread: while one waits, the other goes on.
+    tokio::select! {
+        result = talk => result,
+        () = operator.run(orders) => bail!("the browser's operator stopped"),
     }
 }

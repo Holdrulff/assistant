@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::Config;
-use crate::memory::Message;
+use crate::config::{Config, Limits};
+use crate::memory::{Memory, Message};
 
 pub struct Reply {
     /// Empty only when there are tool calls.
@@ -53,6 +53,29 @@ pub trait Model {
     async fn complete(&self, messages: &[Message], tools: &Value, may_call: bool) -> Result<Reply>;
 }
 
+/// Calls the model, inside the budget. None means that there is no money for it.
+pub async fn ask(
+    model: &impl Model,
+    memory: &Memory,
+    limits: &Limits,
+    budget: f64,
+    messages: &[Message],
+    tools: &Value,
+    may_call: bool,
+) -> Result<Option<Reply>> {
+    let worst = limits.worst_case(messages, tools)?;
+    if memory.spent_today()? + worst > budget {
+        return Ok(None);
+    }
+    // Book first. If the call fails we may still be billed, so the booking stays.
+    let booking = memory.reserve(worst)?;
+    let reply = model.complete(messages, tools, may_call).await?;
+    let cost = limits.cost(reply.input_tokens, reply.output_tokens);
+    memory.settle(booking, reply.input_tokens, reply.output_tokens, cost)?;
+    Ok(Some(reply))
+}
+
+#[derive(Clone)]
 pub struct DeepSeek {
     http: reqwest::Client,
     url: String,

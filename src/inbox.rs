@@ -56,6 +56,7 @@ impl Inbox {
         // WAL lets the receiver write while the worker uses its own connection.
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA secure_delete = ON;
              CREATE TABLE IF NOT EXISTS instinct_task (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  person TEXT NOT NULL,
@@ -166,6 +167,9 @@ impl Inbox {
     pub fn erase(&self, id: &str) -> Result<()> {
         let sql = "UPDATE inbox SET text = '', state = ?2 WHERE id = ?1";
         self.db.execute(sql, [id, State::Completed.name()])?;
+        // The old text is also in the log of changes, until this empties it.
+        self.db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(())
     }
 
@@ -221,6 +225,24 @@ pub(crate) mod tests {
             chat: "chat".into(),
             text: format!("text {id}"),
         }
+    }
+
+    #[test]
+    fn what_is_erased_leaves_nothing_in_the_file() {
+        let file = TempDb::new("erase");
+        let inbox = Inbox::open(&file.0).unwrap();
+        let mut secret = message("a");
+        secret.text = format!("/login joe {}", "walrus".repeat(50));
+        inbox.add(&secret).unwrap();
+        inbox.add(&message("b")).unwrap();
+        let written = || {
+            let files = [file.0.clone(), format!("{}-wal", file.0)];
+            let bytes = files.map(|path| std::fs::read(path).unwrap_or_default());
+            bytes.concat().windows(6).any(|part| part == b"walrus")
+        };
+        assert!(written());
+        inbox.erase("a").unwrap();
+        assert!(!written());
     }
 
     #[test]

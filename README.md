@@ -74,35 +74,43 @@ When DeepSeek cannot open a link **you** sent, the bot opens it in a browser of 
 
 ### Doing things on a site
 
-Send a link and say what to do: "go to https://... and order 10 loaves in my name", "fill in this form and show me before sending", "send me a picture of this site". Only you can.
+Name a site, or send a link, and say what to do: "open the library's site and see if they have Dune", "fill in this form in my name", "send me a picture of this page". Only you can. If you only name a site, the bot finds the address and always shows it: **check it**.
 
-- **Every button needs your "yes".** The bot sends a picture, the site's address, the button and what it filled in. `yes` or `sim` alone presses it; anything else stops the task. If the page changed in the meantime, it asks again. Look at the picture: a field that already came filled in is only there.
-- Following links and filling in fields do not ask, because nothing is sent yet. Some sites do send what you type at once.
+The browser works beside the conversation, so the bot goes on talking to you and to others. The page stays open, and you steer it in plain words: "scroll down", "open the second one", "where are you?", "show me". `stop` alone stops it at once. It closes when you say so, or 10 minutes after its last use.
+
+- **What sends, deletes, buys or publishes needs your "yes".** The bot sends a picture, the site's address, the button and what it filled in. `yes` or `sim` alone presses it; with anything else it does not. If the page changed in the meantime, it asks again. Look at the picture: a field that already came filled in is only there.
+- The model judges what a button does, and it can be wrong. So these always ask, whatever it says: names like "send", "delete", "buy" or "save" in English and Portuguese, buttons without a name, and any button but a search after filling something in. **A button with a harmless name can still do something.**
+- Following links and filling in fields do not ask. Some sites do send what you type at once.
 - If something is missing, it asks you. Never answer with a password or a code.
-- One task at a time: at most 15 actions, 2 minutes of work and US$ 0.03. It waits 10 minutes for you, and answers other people meanwhile. A restart drops it. You are told of both.
+- Each request has at most 15 actions, 2 minutes of work and US$ 0.03. A restart closes the browser.
 - It is told never to buy or pay. Prices and sites can trick it, so the last word is your "yes".
 
 ### Your accounts on sites
 
-The bot can sign in to a site for you: "what are my grades on school?". **Start with an account you can afford to lose.** Sites can block robots, and what is on the page goes to DeepSeek.
+The bot can sign in to a site for you: "what are my grades on school?". **Start with an account you can afford to lose.** Sites can block robots, and what is on the page goes to DeepSeek. If a site blocks it, the bot says so and does not hide that it is a robot.
 
-Accounts are added on the PC, never on WhatsApp. First make a key, and put it in `.env` as `VAULT_KEY`:
+First make a key, once, and put it in `.env` as `VAULT_KEY`:
 
     docker compose exec assistant account key
     docker compose up -d
 
-Then add one. It asks for the user name and the password, and does not show the password:
+Then ask for something on the site. When it reaches the sign-in page, the bot sends a picture and "I am at **school.example**". **Check the address**, and answer:
+
+    /login user password
+
+Everything after the user's name is the password. The program takes this message before any model, erases it from the bot's database, types it only on the site it showed you, and keeps it in the vault. Next time you only say "yes". **Erase the message from your chat too**: WhatsApp keeps it on your phone, and in your backups. To keep the password out of WhatsApp, add the account on the PC instead:
 
     docker compose exec assistant account add school https://school.example/login
 
 `account list` shows them, and `account remove school` erases one.
 
-- The password is kept encrypted, and only the browser's user reads it. The model, WhatsApp, the logs and the bot itself never see it. It is typed only on the site it was saved for.
-- **It signs in only after your "yes"**, and each button inside asks again. Inside an account it cannot open other sites or write on them.
-- If the site asks for a code, the bot asks you for it. Send only the code. It is typed once, erased, and never shown to a model. If you take more than 5 minutes, it is not used. **Send a code only when the message starts with 🔑 and you have just said "yes" to that account.**
+- The password is kept encrypted, and only the browser's user reads it. No model and no log ever gets it. It is typed only on the site it was saved for.
+- **With a saved account it signs in only after your "yes".** Inside an account it cannot open other sites or write on them.
+- A wrong password is not tried again: you are told, and can send another `/login`.
+- If the site asks for a code, the bot asks you for it. Send only the code. It is typed once, erased, and never shown to a model. If you take more than 5 minutes, it is not used. **Send a code only when the message starts with 🔑 and you have just signed in to that account.**
 - If the site wants an approval on your phone, approve it and answer `ok`.
 - The session is kept, encrypted, so the next time usually needs no password or code. `/accounts signout school` forgets it.
-- Banks, email, gov.br and WhatsApp are refused: whoever has one of them can take the rest. The list is short, so do not add others like them.
+- Banks, gov.br, WhatsApp and most email are refused: whoever has one of them can take the rest. Google is accepted: **do not use your main one**, since its email can reset your other passwords. The list, `container/never`, is short, so do not add others like them.
 - Whoever holds your unlocked phone can use these accounts. Whoever controls your PC has the passwords.
 
 ### Commands
@@ -117,6 +125,7 @@ Only you can use them, and only as a message of their own. Contacts listed in `T
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
 | `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
+| `/login <user> <password>` | Signs in to the site that is open, when the bot asks for it |
 | `/accounts` | Lists the sites it can sign in to |
 | `/accounts signout <name>` | Forgets a session. The password stays |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
@@ -197,7 +206,7 @@ Tests are at the end of each file. The memory tests are in `harness.rs`, which u
 
 ## Cost
 
-- Default cap: US$ 0.10 per day. The day turns at midnight UTC (9 pm in Brasilia).
+- Default cap: US$ 0.25 per day. The day turns at midnight UTC (9 pm in Brasilia).
 - Before each call, the worst possible cost is reserved; afterwards, it is replaced by the real one. If the call fails, the reservation stays, because DeepSeek may have charged for it.
 - The default prices are the peak ones and ignore the cache discount, so real spending tends to be lower. Check the [current prices](https://api-docs.deepseek.com/quick_start/pricing/).
 
