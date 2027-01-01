@@ -22,7 +22,7 @@ Me (main number) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
 
 - **Channel:** receives and sends messages. Terminal in stage 1, WhatsApp in stage 2. It is the only part that knows about WhatsApp.
 - **Harness:** builds the context, calls the model, runs allowed tools and saves everything.
-- **Workspace:** a separate container with its own folder. The agent cannot reach the rest of the PC.
+- **Workspace:** a separate container with its own folder. The agent cannot reach the rest of the PC. One makes files, without internet (batch 4). Another changes code on GitHub, without my files (batch 6).
 
 ## 3. Decisions
 
@@ -37,7 +37,7 @@ Me (main number) <-> WhatsApp <-> Harness (Rust) <-> DeepSeek API
 | Database | SQLite | One user, one process |
 | Who writes | Claude writes and explains each part | Learn Rust by reading |
 | Runtime | Docker (Linux) | The library does not guarantee Windows support |
-| Coding | OpenCode inside the workspace | It already exists; do not build a coding agent from scratch |
+| Coding on GitHub | OpenCode inside its workspace | It already exists; do not build a coding agent from scratch |
 
 Discarded: Cloud API (charges per answer for AI in Brazil and requires Meta's approval) and WhatsApp's official agent (not available on my account; look again if it shows up).
 

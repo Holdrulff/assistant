@@ -1,4 +1,4 @@
-# Batch 4: calendar and email
+# Batch 5: calendar and email
 
 **Goal:** know my day and help with email, without being able to do damage.
 
@@ -8,12 +8,12 @@ This is the most private data so far, and what the bot reads goes to DeepSeek. E
 
 | Step | What | Google permission |
 |---|---|---|
-| 4.1 | Sign in, and read the calendar | `calendar.events` |
-| 4.2 | Create an event, with my "yes" | Same |
-| 4.3 | Read email | `gmail.readonly` |
-| 4.4 | Write a draft, with my "yes" | `gmail.compose` |
+| 5.1 | Sign in, and read the calendar | `calendar.events` |
+| 5.2 | Create an event, with my "yes" | Same |
+| 5.3 | Read email | `gmail.readonly` |
+| 5.4 | Write a draft, with my "yes" | `gmail.compose` |
 
-## 4.1 Sign in and calendar
+## 5.1 Sign in and calendar
 
 **What I do once:** create a Google Cloud project, turn on the Calendar API and create a "desktop app" key. The bot has a command that opens Google's page on my PC and saves the permission. A step-by-step guide comes with the code.
 
@@ -27,20 +27,20 @@ Tool `calendar(from, to)`: up to 31 days and 50 events. Google already sorts out
 - An invitation is written by someone else, so its text is data. Only title, time and place go to the model, never the description.
 - The morning summary of batch 1 gains the day's events. That still does not call the model.
 
-## 4.2 Creating events
+## 5.2 Creating events
 
 - Preview with title, day, time and calendar. It warns when there is already something at that time.
 - **No guests:** inviting people sends them email. No changing or deleting either.
 - "I have the dentist on Friday at 3" keeps going to memory. It goes to the calendar only when I ask, so nothing is doubled.
 
-## 4.3 Reading email
+## 5.3 Reading email
 
 - Only when I ask. Nothing reads my mail in the background.
 - **Only messages with the label `Assistant`**, checked by the harness. I choose what gets it, and Gmail filters can do that by themselves. This keeps password resets and login codes out.
 - Lists sender, subject and date, 20 at most. One message at a time is opened, by the reader from batch 2.
 - No attachments and no opening of links.
 
-## 4.4 Drafts
+## 5.4 Drafts
 
 - The bot writes and leaves it in Gmail's drafts. **I press send, in Gmail.**
 - Google's permission for drafts also allows sending. The code has no function that sends, and a test guards that.
