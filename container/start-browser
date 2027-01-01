@@ -23,7 +23,7 @@ as-user browser env -i PATH="$PATH" HOME=/home/browser \
   AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium-sandboxed \
   AGENT_BROWSER_PROXY=http://127.0.0.1:4750 \
   AGENT_BROWSER_PROXY_BYPASS='<-loopback>' \
-  AGENT_BROWSER_IDLE_TIMEOUT_MS=60000 \
+  AGENT_BROWSER_IDLE_TIMEOUT_MS=660000 \
   AGENT_BROWSER_MAX_OUTPUT=8000 \
   AGENT_BROWSER_NO_WEBMCP=1 \
   socat UNIX-LISTEN:/run/browser/mcp.sock,fork,max-children=1,mode=0666 EXEC:browser-session &

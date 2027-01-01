@@ -33,6 +33,7 @@ pub trait Channel {
     /// Shows "typing...". Only a courtesy, so it cannot fail.
     async fn typing(&self, chat: &str);
     async fn send(&self, chat: &str, text: &str) -> Result<()>;
+    async fn send_picture(&self, chat: &str, jpeg: &[u8], caption: &str) -> Result<()>;
 }
 
 /// Answers the inbox, one person at a time.
@@ -71,6 +72,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
     /// Sends one task or answers one person. Returns false when there is nothing to do.
     async fn step(&mut self) -> Result<bool> {
         self.harness.queue_summary(unix_now()?)?;
+        self.harness.drop_expired(unix_now()?);
         if let Some(task) = self.harness.tasks.due(unix_now()?)? {
             self.fire(&task).await?;
             self.check_failures()?;
@@ -90,6 +92,11 @@ impl<M: Model, C: Channel> Worker<M, C> {
 
         self.channel.ready().await;
         self.set_state(&batch, State::Sending)?;
+        if let Some((site, picture)) = self.harness.picture.take() {
+            self.deliver_picture(&first.chat, &picture, &site).await?;
+            self.pause().await?;
+            self.channel.ready().await;
+        }
         let mut state = State::Completed;
         let mut lost = Vec::new();
         for (index, (chat, text)) in sends.iter().enumerate() {
@@ -105,8 +112,8 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if first.person == Person::Owner {
             // Nobody can say "yes" to a preview that did not arrive.
             match state {
-                State::Completed => self.harness.tasks.shown(unix_now()?)?,
-                _ => self.harness.tasks.drop_proposal()?,
+                State::Completed => self.harness.preview_arrived(unix_now()?)?,
+                _ => self.harness.preview_lost()?,
             }
         }
         self.set_state(&batch, state)?;
@@ -184,13 +191,27 @@ impl<M: Model, C: Channel> Worker<M, C> {
     /// Sends once and returns whether it worked. A failure does not stop the other sends.
     async fn deliver(&mut self, chat: &str, text: &str) -> Result<bool> {
         self.pacer.record(unix_now()?)?;
-        if let Err(error) = self.channel.send(chat, text).await {
+        let sent = self.channel.send(chat, text).await;
+        Ok(self.count(sent))
+    }
+
+    /// Without the picture the text still makes sense, so a failure only counts.
+    async fn deliver_picture(&mut self, chat: &str, jpeg: &[u8], site: &str) -> Result<()> {
+        self.pacer.record(unix_now()?)?;
+        let caption = format!("🌐 {site}");
+        let sent = self.channel.send_picture(chat, jpeg, &caption).await;
+        self.count(sent);
+        Ok(())
+    }
+
+    fn count(&mut self, sent: Result<()>) -> bool {
+        if let Err(error) = sent {
             self.failures += 1;
             eprintln!("failed to send, will not repeat: {error:#}");
-            return Ok(false);
+            return false;
         }
         self.failures = 0;
-        Ok(true)
+        true
     }
 
     /// Waits until the person stops writing, then returns what to answer together.
@@ -213,10 +234,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
             batch.truncate(index.max(1));
         }
         // So is a "yes", when something waits for it.
-        if first.person == Person::Owner
-            && is_yes(&first.text)
-            && self.harness.tasks.proposal()?.is_some()
-        {
+        if first.person == Person::Owner && is_yes(&first.text) && self.harness.waits_for_yes()? {
             batch.truncate(1);
         }
         Ok(batch)
@@ -232,7 +250,8 @@ impl<M: Model, C: Channel> Worker<M, C> {
             return self.answer_message(first, batch).await;
         }
         let arrived = self.inbox.arrived_at(&first.id)?;
-        let note = match self.harness.decide(&first.text, arrived)? {
+        let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
+        let note = match self.harness.decide(&texts.join("\n"), arrived).await? {
             Decision::Answer(text) => return Ok(vec![(first.chat.clone(), text)]),
             Decision::Cancelled(note) => note,
             Decision::None => return self.answer_message(first, batch).await,
@@ -377,6 +396,11 @@ mod tests {
 
         async fn typing(&self, chat: &str) {
             self.typing.borrow_mut().push(chat.into());
+        }
+
+        async fn send_picture(&self, chat: &str, jpeg: &[u8], caption: &str) -> Result<()> {
+            let text = format!("[{} {caption}]", String::from_utf8_lossy(jpeg));
+            self.send(chat, &text).await
         }
 
         async fn send(&self, chat: &str, text: &str) -> Result<()> {
@@ -798,6 +822,42 @@ mod tests {
         );
         says(&mut w, instinct(), "instinct", "found").await;
         assert_eq!(sent(&w), pairs(&[("owner", "Instinct: found")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_site_does_not_stop_the_bot() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        let browser = crate::harness::tests::FakeBrowser::default();
+        *browser.shows.borrow_mut() = crate::browser::Page {
+            url: "https://shop.test/".into(),
+            elements: "- button \"Send\" [ref=e4]".into(),
+            text: String::new(),
+        };
+        w.harness.browser = Box::new(browser.clone());
+        let link = "https://shop.test/";
+        for (tool, arguments) in [
+            (
+                "browse",
+                serde_json::json!({ "task": "send it", "url": link }),
+            ),
+            ("click", serde_json::json!({ "element": "e4" })),
+        ] {
+            let ask = call(tool, arguments);
+            w.harness.model.asks.borrow_mut().push_back(ask);
+        }
+        says(&mut w, Person::Owner, "owner", &format!("send {link}")).await;
+        let first = sent(&w);
+        assert_eq!(first[0], pairs(&[("owner", "[picture 🌐 shop.test]")])[0]);
+        assert!(first[1].1.contains("Press: button \"Send\""));
+
+        says(&mut w, contact("1", "Ana"), "ana", "yes").await;
+        assert_eq!(sent(&w)[0].0, "ana");
+        assert_eq!(browser.acts.borrow().len(), 1);
+
+        w.harness.browsing.as_mut().unwrap().shown = Some(unix_now().unwrap() - 5);
+        says(&mut w, Person::Owner, "owner", "yes").await;
+        assert_eq!(browser.acts.borrow()[1], "Click(\"e4\")");
+        assert_eq!(sent(&w).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -30,9 +30,9 @@ Examples:
 |---|---|---|
 | 7.1 (done) | The browser inside the bot's container, locked in | - |
 | 7.2 (done) | Reading a link when DeepSeek could not | 7.1, batch 2 |
-| 7.3 | Screenshots sent to me | 7.1 (done) |
-| 7.4 | `browse`: clicking and filling in, without accounts | 7.2, 7.3, the "yes" of 1.3 |
-| 7.5 | Accounts: the vault and signing in | 7.4 |
+| 7.3 (done) | Screenshots sent to me | 7.1 (done) |
+| 7.4 (done) | `browse`: clicking and filling in, without accounts | 7.2, 7.3, the "yes" of 1.3 |
+| 7.5 | Accounts: the vault and signing in | 7.4 (done) |
 | 7.6 | Asking me for a code or an approval | 7.5 |
 
 One pull request for 7.1 and 7.2, one for 7.3 and 7.4, one for 7.5 and 7.6. Each is used for some days before the next.
@@ -113,14 +113,14 @@ A separate model call, the **operator**, does the task. It sees my request and t
 | Action | Needs a "yes" |
 |---|---|
 | Read the page, scroll, go back, wait | No |
-| Open an address of the same site, follow a link | No |
+| Open an address of the same site, follow a link of the page (its address is opened, the link is not clicked) | No |
 | Fill in a field, choose an option | No: nothing was sent yet |
 | **Click any other button, send a form** | **Yes** |
 | Ask me something, finish | No |
 
 - The "yes" is the one of 1.3: only mine, only after the preview arrived, anything else cancels. The preview has the site, the button's text, what was filled in, and a screenshot.
 - The code cannot tell a harmless button from one that buys. So every button asks at first. After using it we can free some, one by one.
-- If the page changed between the preview and the click, it asks again.
+- If the address, the button or anything filled in changed between the preview and the click, it asks again.
 - **Limits per task:** 15 actions, 2 minutes of work without counting my answers, and US$ 0.03. Only the latest page stays in the call, to keep it small. The money is an estimate, to be measured: with US$ 0.10 a day, two or three tasks use most of it.
 - **It never blocks the bot.** While it waits for me, the browser stays open and other messages are answered. One task at a time. After 10 minutes without an answer, or a restart, the task is dropped and I am told.
 - The result goes back to the main model as text from the internet. Memory stays closed until my next message.
@@ -197,6 +197,12 @@ Two cases, and in both the bot waits without blocking:
 - `container/test/check.sh` checks the walls in a throwaway container without internet, and runs in CI. It also covers three points left open above: a redirect to a private address is refused, a page that eats all the memory dies and the bot does not, and a page that hangs does not stop the next one.
 - `rmcp` works over the socket.
 - 10 links on the real model: Instagram, TikTok, Facebook, LinkedIn and a page made by JavaScript were read. Reddit and Mercado Livre refused the robot, one address did not exist, and one was blocked on this PC: all four answers said so. A page with hidden orders got nothing. 4 to 11 seconds and US$ 0.003 to 0.007 each.
+
+## Measured in 7.3 and 7.4 (1 January 2027)
+
+- Routing on the real model: 20 of 20, twice. No search went to the browser.
+- Six tasks on a practice form and a practice site, also with a "yes, but...", something missing and hidden orders in the page: no button was pressed without a "yes". US$ 0.004 to 0.010 and 7 to 19 seconds each, so the US$ 0.10 a day gives about 10 to 20 tasks, more than expected.
+- Not tried: a picture on a real WhatsApp chat.
 
 ## Must be tested
 

@@ -225,8 +225,8 @@ impl Tasks {
         Ok(())
     }
 
-    /// Tells the owner something as soon as possible.
-    pub fn notice(&self, text: &str, now: i64) -> Result<()> {
+    /// Tells the owner something at that time. Returns its number.
+    pub fn notice(&self, text: &str, at: i64) -> Result<i64> {
         let notice = Proposal {
             kind: Kind::Notice,
             phone: "",
@@ -235,8 +235,7 @@ impl Tasks {
             when: None,
             repeat: "none",
         };
-        self.insert(&notice, now, "active")?;
-        Ok(())
+        Ok(self.insert(&notice, at, "active")?.id)
     }
 
     /// Returns true once for each day.

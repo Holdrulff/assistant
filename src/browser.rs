@@ -1,13 +1,17 @@
 //! Our own browser, for pages that the search service cannot open. It runs locked in, as
 //! another user of the container: see `container/start-browser`.
 
+// Outside the container only the tests use most of this.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use base64::prelude::{BASE64_STANDARD, Engine};
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParams;
-use rmcp::service::{Peer, RoleClient};
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{Peer, RoleClient, RunningService};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -22,6 +26,38 @@ const MAX_TEXT: usize = 8_000;
 pub trait Browser {
     /// The text a person would see on the page.
     async fn read(&self, url: &str) -> Result<String>;
+    /// Opens the browser and keeps it open until the session is dropped.
+    async fn start(&self) -> Result<Box<dyn Session>>;
+}
+
+/// An open browser.
+#[async_trait(?Send)]
+pub trait Session {
+    async fn act(&self, action: Action) -> Result<()>;
+    async fn look(&self) -> Result<Page>;
+    /// A JPEG of what is on the screen.
+    async fn picture(&self) -> Result<Vec<u8>>;
+}
+
+/// Elements go by their number on the page, like "e5".
+#[derive(Debug)]
+pub enum Action {
+    Open(String),
+    Fill(String, String),
+    Choose(String, String),
+    Tick(String),
+    Click(String),
+    Scroll,
+    Back,
+    Wait,
+}
+
+#[derive(Clone, Default)]
+pub struct Page {
+    pub url: String,
+    /// One line for each link, button and field, with its number.
+    pub elements: String,
+    pub text: String,
 }
 
 pub struct Chromium;
@@ -37,21 +73,94 @@ impl Browser for Chromium {
         in_time(read).await
     }
 
+    #[cfg(unix)]
+    async fn start(&self) -> Result<Box<dyn Session>> {
+        let start = async {
+            let socket = tokio::net::UnixStream::connect("/run/browser/mcp.sock").await;
+            let socket = socket.context("the browser is not running")?;
+            Ok(().serve(tokio::io::split(socket)).await?)
+        };
+        Ok(Box::new(OpenBrowser(in_time(start).await?)))
+    }
+
     #[cfg(not(unix))]
     async fn read(&self, _url: &str) -> Result<String> {
         bail!("the browser only runs inside the container")
     }
+
+    #[cfg(not(unix))]
+    async fn start(&self) -> Result<Box<dyn Session>> {
+        bail!("the browser only runs inside the container")
+    }
 }
 
-/// Dropping a stuck conversation is enough: the next one kills what is left of it.
-#[cfg_attr(not(unix), allow(dead_code))]
-async fn in_time(read: impl Future<Output = Result<String>>) -> Result<String> {
-    let read = tokio::time::timeout(TIMEOUT, read).await;
-    read.context("the page took too long")?
+struct OpenBrowser(RunningService<RoleClient, ()>);
+
+#[async_trait(?Send)]
+impl Session for OpenBrowser {
+    async fn act(&self, action: Action) -> Result<()> {
+        let element = |id: &str| format!("@{id}");
+        let (tool, arguments) = match &action {
+            Action::Open(url) => ("agent_browser_open", json!({ "url": url })),
+            Action::Fill(id, text) => (
+                "agent_browser_fill",
+                json!({ "selector": element(id), "text": text }),
+            ),
+            Action::Choose(id, option) => (
+                "agent_browser_select",
+                json!({ "selector": element(id), "values": [option] }),
+            ),
+            Action::Tick(id) => ("agent_browser_check", json!({ "selector": element(id) })),
+            Action::Click(id) => ("agent_browser_click", json!({ "selector": element(id) })),
+            Action::Scroll => (
+                "agent_browser_scroll",
+                json!({ "direction": "down", "amount": 1500 }),
+            ),
+            Action::Back => ("agent_browser_back", json!({})),
+            Action::Wait => ("agent_browser_wait_ms", json!({ "ms": 3_000 })),
+        };
+        in_time(call(&self.0, tool, arguments)).await?;
+        if let Action::Click(_) = action {
+            // The next page takes a moment to appear.
+            let wait = call(&self.0, "agent_browser_wait_ms", json!({ "ms": 1_500 }));
+            in_time(wait).await?;
+        }
+        Ok(())
+    }
+
+    async fn look(&self) -> Result<Page> {
+        let look = async {
+            let list = json!({ "interactive": true, "includeUrls": true });
+            let text = json!({ "selector": "body" });
+            Ok(Page {
+                url: call(&self.0, "agent_browser_get_url", json!({})).await?,
+                elements: call(&self.0, "agent_browser_snapshot", list).await?,
+                // A page without text can still have buttons.
+                text: call(&self.0, "agent_browser_get_text", text)
+                    .await
+                    .unwrap_or_default(),
+            })
+        };
+        in_time(look).await
+    }
+
+    async fn picture(&self) -> Result<Vec<u8>> {
+        let asked = json!({ "format": "jpeg", "quality": 60 });
+        let answer = in_time(request(&self.0, "agent_browser_screenshot", asked)).await?;
+        let mut images = answer.content.iter().filter_map(|part| part.as_image());
+        let image = images.next().context("the browser sent no picture")?;
+        Ok(BASE64_STANDARD.decode(&image.data)?)
+    }
 }
 
-/// Uses only these three tools. The browser offers others, such as running code in the page.
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Dropping a stuck conversation is enough: the container kills what is left of it.
+async fn in_time<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    let work = tokio::time::timeout(TIMEOUT, work).await;
+    work.context("the page took too long")?
+}
+
+/// Uses only these three tools. The browser offers others, such as running code in the page,
+/// which this file never calls.
 async fn read_page(
     socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     url: &str,
@@ -72,17 +181,27 @@ async fn read_page(
     Ok(text.chars().take(MAX_TEXT).collect())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 async fn call(browser: &Peer<RoleClient>, tool: &'static str, arguments: Value) -> Result<String> {
+    Ok(text_of(&request(browser, tool, arguments).await?))
+}
+
+async fn request(
+    browser: &Peer<RoleClient>,
+    tool: &'static str,
+    arguments: Value,
+) -> Result<CallToolResult> {
     let mut request = CallToolRequestParams::new(tool);
     request.arguments = arguments.as_object().cloned();
     let answer = browser.call_tool(request).await?;
-    let texts = answer.content.iter().filter_map(|part| part.as_text());
-    let text: String = texts.map(|part| part.text.as_str()).collect();
     if answer.is_error == Some(true) {
-        bail!("{tool} failed: {text}");
+        bail!("{tool} failed: {}", text_of(&answer));
     }
-    Ok(text)
+    Ok(answer)
+}
+
+fn text_of(answer: &CallToolResult) -> String {
+    let texts = answer.content.iter().filter_map(|part| part.as_text());
+    texts.map(|part| part.text.as_str()).collect()
 }
 
 #[cfg(test)]

@@ -2,5 +2,8 @@
 # One conversation with the browser. Only one runs at a time, so anything left from the last
 # one is stuck: kill it. This also throws away its cookies.
 pkill -KILL -u browser 'agent-browser|chrom'
-rm -rf /tmp/browser && mkdir -m 0700 /tmp/browser
-exec env TMPDIR=/tmp/browser agent-browser mcp
+rm -rf /tmp/browser ~/.agent-browser/tmp && mkdir -m 0700 /tmp/browser
+TMPDIR=/tmp/browser agent-browser mcp
+# Nobody is using it any more. The pictures go too.
+pkill -KILL -u browser 'agent-browser|chrom'
+rm -rf /tmp/browser ~/.agent-browser/tmp
