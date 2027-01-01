@@ -28,7 +28,7 @@ Each model has: a short name, the provider, the id there, the price, whether it 
 - **The budget uses each model's own price.** Today there is one price for everything. A free model costs zero, but its tokens are still recorded.
 - Each request is written the way its provider understands it. What only DeepSeek knows, such as `thinking`, does not go to the others.
 - The thinking of one model is never sent to another. DeepSeek refuses a tool call without its thinking, so it gets a fixed sentence in its place.
-- Whether a model sees images enters the list with batch 3, the first to send one.
+- Whether a model sees images is not in the list: in batch 3, one reader opens every file, and it is always DeepSeek.
 - The prompt says which model is really answering.
 
 ## 9.2 `/model` and `/effort`

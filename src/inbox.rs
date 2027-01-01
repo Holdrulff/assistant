@@ -2,6 +2,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::contacts::Person;
+use crate::files::Reference;
 use crate::memory::add_column;
 
 /// A message waiting for an answer.
@@ -14,9 +15,11 @@ pub struct Incoming {
     pub text: String,
     /// The message they answered with this one. May be someone else's words.
     pub quote: String,
+    /// What came with it, or instead of it. Downloaded only when its turn comes.
+    pub file: Option<Reference>,
 }
 
-const COLUMNS: &str = "id, person, name, chat, text, quote";
+const COLUMNS: &str = "id, person, name, chat, text, quote, file";
 
 fn incoming(row: &Row) -> rusqlite::Result<Incoming> {
     Ok(Incoming {
@@ -25,6 +28,7 @@ fn incoming(row: &Row) -> rusqlite::Result<Incoming> {
         chat: row.get(3)?,
         text: row.get(4)?,
         quote: row.get(5)?,
+        file: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
     })
 }
 
@@ -80,14 +84,15 @@ impl Inbox {
         add_column(&db, "inbox", "person", "TEXT NOT NULL DEFAULT 'owner'")?;
         add_column(&db, "inbox", "name", "TEXT NOT NULL DEFAULT ''")?;
         add_column(&db, "inbox", "quote", "TEXT NOT NULL DEFAULT ''")?;
+        add_column(&db, "inbox", "file", "TEXT NOT NULL DEFAULT 'null'")?;
         Ok(Self { db })
     }
 
     /// Stores a new message. A repeated id changes nothing.
     pub fn add(&self, message: &Incoming) -> Result<()> {
         self.db.execute(
-            "INSERT INTO inbox (id, person, name, chat, text, quote, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO inbox (id, person, name, chat, text, quote, file, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (id) DO NOTHING",
             params![
                 message.id,
@@ -96,6 +101,7 @@ impl Inbox {
                 message.chat,
                 message.text,
                 message.quote,
+                serde_json::to_string(&message.file)?,
                 State::Pending.name(),
             ],
         )?;
@@ -171,7 +177,7 @@ impl Inbox {
     /// Erases a message that must not be kept, before it is used. It is not handled again.
     /// Returns false when the old text is still in the log: see `empty_log`.
     pub fn erase(&self, id: &str) -> Result<bool> {
-        let sql = "UPDATE inbox SET text = '', quote = '', state = ?2 WHERE id = ?1";
+        let sql = "UPDATE inbox SET text = '', quote = '', file = 'null', state = ?2 WHERE id = ?1";
         self.db.execute(sql, [id, State::Completed.name()])?;
         self.empty_log()
     }
@@ -185,11 +191,13 @@ impl Inbox {
         Ok(!busy)
     }
 
+    /// The way to a file, and the key that opens it, are kept only while they are needed.
     pub fn set_state(&self, id: &str, state: State) -> Result<()> {
-        self.db.execute(
-            "UPDATE inbox SET state = ?2 WHERE id = ?1",
-            [id, state.name()],
-        )?;
+        let sql = match state {
+            State::Pending => "UPDATE inbox SET state = ?2 WHERE id = ?1",
+            _ => "UPDATE inbox SET state = ?2, file = 'null' WHERE id = ?1",
+        };
+        self.db.execute(sql, [id, state.name()])?;
         Ok(())
     }
 
@@ -237,6 +245,7 @@ pub(crate) mod tests {
             chat: "chat".into(),
             text: format!("text {id}"),
             quote: String::new(),
+            file: None,
         }
     }
 
@@ -255,6 +264,24 @@ pub(crate) mod tests {
         let bytes = files.map(|path| std::fs::read(path).unwrap_or_default());
         let mut parts = bytes.iter().flat_map(|file| file.windows(text.len()));
         parts.any(|part| part == text.as_bytes())
+    }
+
+    #[test]
+    fn a_file_is_kept_only_until_its_answer() {
+        use crate::files::{Kind, tests::reference};
+        let file = TempDb::new("file");
+        let inbox = Inbox::open(&file.0).unwrap();
+        let mut photo = message("a");
+        photo.file = Some(reference(Kind::Photo, "jpg"));
+        inbox.add(&photo).unwrap();
+        let again = Inbox::open(&file.0).unwrap();
+        assert_eq!(again.next_pending().unwrap(), Some(photo));
+        assert!(written(&file.0, "/v/file"));
+        inbox.set_state("a", State::Sending).unwrap();
+        inbox.set_state("a", State::Completed).unwrap();
+        drop(again);
+        assert!(inbox.empty_log().unwrap());
+        assert!(!written(&file.0, "/v/file"));
     }
 
     #[test]

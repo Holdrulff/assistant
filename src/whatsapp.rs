@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use tokio::sync::{Notify, mpsc};
-use whatsapp_rust::download::MediaType;
-use whatsapp_rust::media::{self, ImageOptions};
+use whatsapp_rust::download::{DownloadLimits, Downloadable, MediaType};
+use whatsapp_rust::media::{self, DocumentOptions, ImageOptions};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::types::events::{EventHandler, EventInterest, EventKind};
@@ -20,6 +20,8 @@ use whatsapp_rust::{AppStateResyncMode, InboundDurabilityHook, Jid, PresencePoli
 
 use crate::contacts::{Contacts, Person, full_number, without_ninth_digit};
 use crate::desk::Report;
+use crate::documents::Document;
+use crate::files::{self, Kind, Reference};
 use crate::harness::{Harness, has_secret};
 use crate::inbox::{Inbox, Incoming};
 use crate::instinct;
@@ -29,6 +31,8 @@ use crate::worker::{Channel, Worker};
 
 /// Most messages accepted from one contact in an hour. Ends a loop with another bot.
 const MAX_PER_CONTACT: u32 = 20;
+
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(90);
 
 /// Connects to WhatsApp and answers the owner and saved contacts until told to stop.
 pub async fn run(
@@ -241,6 +245,58 @@ impl Channel for WhatsApp {
         self.0.send_message(&chat, message).await?;
         Ok(())
     }
+
+    async fn download(&self, file: &Reference) -> Result<Vec<u8>> {
+        // Encrypting adds a few bytes.
+        let limits = DownloadLimits::new(file.limit() + 1024, file.limit());
+        let download = self.0.download(file, limits);
+        Ok(tokio::time::timeout(DOWNLOAD_WAIT, download).await??)
+    }
+
+    async fn send_document(&self, chat: &str, document: Document) -> Result<()> {
+        let chat: Jid = chat.parse().context("invalid chat address")?;
+        let options = UploadOptions::default();
+        let upload = self
+            .0
+            .upload(document.bytes, MediaType::Document, options)
+            .await?;
+        let options = DocumentOptions::default()
+            .with_file_name(document.name)
+            .with_mimetype(document.mime);
+        let message = media::document_message(upload, options);
+        self.0.send_message(&chat, message).await?;
+        Ok(())
+    }
+}
+
+impl Downloadable for Reference {
+    fn direct_path(&self) -> Option<&str> {
+        Some(&self.path)
+    }
+
+    fn media_key(&self) -> Option<&[u8]> {
+        Some(&self.key)
+    }
+
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        Some(&self.sent_hash)
+    }
+
+    fn file_sha256(&self) -> Option<&[u8]> {
+        Some(&self.hash)
+    }
+
+    fn file_length(&self) -> Option<u64> {
+        Some(self.size)
+    }
+
+    fn app_info(&self) -> MediaType {
+        match self.kind {
+            _ if self.as_document => MediaType::Document,
+            Kind::Voice => MediaType::Audio,
+            _ => MediaType::Image,
+        }
+    }
 }
 
 /// Saves accepted messages before WhatsApp is told they arrived, so a crash loses nothing.
@@ -298,7 +354,9 @@ impl InboundDurabilityHook for Receiver {
             if accepted {
                 self.wake.notify_one();
             } else if is_direct(source) {
-                eprintln!("Direct message ignored: not text, or not from a saved contact.");
+                eprintln!(
+                    "Direct message ignored: nothing to answer, or not from a saved contact."
+                );
             }
         }
         Ok(())
@@ -379,12 +437,14 @@ const MAX_QUOTE: usize = 2_000;
 /// Decides whether a known person's message enters the inbox.
 fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
     let source = &item.info.source;
-    let text = if person.is_instinct() {
-        instinct::describe(&item.message)?
-    } else {
-        item.message.text_content()?.to_string()
+    if !is_direct(source) {
+        return None;
+    }
+    let (text, file) = match person.is_instinct() {
+        true => (instinct::describe(&item.message)?, None),
+        false => content(&item.message),
     };
-    if !is_direct(source) || text.trim().is_empty() {
+    if text.trim().is_empty() && file.is_none() {
         return None;
     }
     // The sender picks the id, so a contact must not be able to use up one of someone else's.
@@ -398,7 +458,74 @@ fn accept(item: &InboundMessage, person: Person) -> Option<Incoming> {
         chat: source.chat.to_non_ad_string(),
         text,
         quote: quoted(&item.message).unwrap_or_default(),
+        file,
     })
+}
+
+/// What was written, and the file that it came with.
+fn content(message: &Message) -> (String, Option<Reference>) {
+    let message = message.get_base_message();
+    let text = message.text_content().or_else(|| message.get_caption());
+    (text.unwrap_or_default().into(), attached(message))
+}
+
+fn attached(message: &Message) -> Option<Reference> {
+    if let Some(image) = message.image_message.as_option() {
+        let ending = files::ending("", image.mimetype.as_deref().unwrap_or("image/jpeg"));
+        return Some(reference(image, Kind::Photo, ending));
+    }
+    if let Some(audio) = message.audio_message.as_option() {
+        // The only format of WhatsApp's own voice messages. Songs come in others.
+        let mime = audio.mimetype.as_deref().unwrap_or_default();
+        let ending = mime.starts_with("audio/ogg").then_some("ogg");
+        return Some(Reference {
+            seconds: audio.seconds.unwrap_or_default(),
+            ..reference(audio, Kind::Voice, ending)
+        });
+    }
+    if let Some(document) = message.document_message.as_option() {
+        let name = document.file_name.as_deref().unwrap_or_default();
+        let ending = files::ending(name, document.mimetype.as_deref().unwrap_or_default());
+        let kind = match ending.is_some_and(files::is_photo) {
+            true => Kind::Photo,
+            false => Kind::Document,
+        };
+        return Some(Reference {
+            as_document: true,
+            ..reference(document, kind, ending)
+        });
+    }
+    let unknown = message.sticker_message.is_set()
+        || message.video_message.is_set()
+        || message.ptv_message.is_set()
+        || message.location_message.is_set()
+        || message.live_location_message.is_set()
+        || message.contact_message.is_set();
+    unknown.then(|| Reference {
+        kind: Kind::Other,
+        ..Reference::default()
+    })
+}
+
+/// A file without a known type, or without the way to it, is one that we cannot open.
+fn reference(file: &dyn Downloadable, kind: Kind, ending: Option<&str>) -> Reference {
+    let bytes = |bytes: Option<&[u8]>| bytes.unwrap_or_default().to_vec();
+    let complete = file.direct_path().is_some() && file.media_key().is_some();
+    Reference {
+        kind: if complete && ending.is_some() {
+            kind
+        } else {
+            Kind::Other
+        },
+        ending: ending.unwrap_or_default().into(),
+        size: file.file_length().unwrap_or_default(),
+        seconds: 0,
+        as_document: false,
+        path: file.direct_path().unwrap_or_default().into(),
+        key: bytes(file.media_key()),
+        hash: bytes(file.file_sha256()),
+        sent_hash: bytes(file.file_enc_sha256()),
+    }
 }
 
 /// The message that this one answers, when a model may read it.
@@ -435,7 +562,7 @@ mod tests {
     };
     use whatsapp_rust::wacore::types::message::MessageInfo;
     use whatsapp_rust::waproto::protobuf::MessageField;
-    use whatsapp_rust::waproto::whatsapp::message::ImageMessage;
+    use whatsapp_rust::waproto::whatsapp::message::{AudioMessage, DocumentMessage, ImageMessage};
 
     use super::*;
     use crate::contacts::tests::contact;
@@ -525,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn only_instinct_may_send_what_is_not_text() {
+    fn what_instinct_sends_besides_text_is_told_and_not_opened() {
         let mut photo = whatsapp_rust::waproto::whatsapp::message::ImageMessage::default();
         photo.mimetype = Some("image/jpeg".into());
         let mut image = Message::default();
@@ -539,8 +666,10 @@ mod tests {
             .info(Arc::new(info))
             .build();
         let from = |name| accept(&item, contact("14155550100", name));
-        assert!(from("Instinct").unwrap().text.contains("[image"));
-        assert_eq!(from("Ana"), None);
+        let instinct = from("Instinct").unwrap();
+        assert!(instinct.text.contains("[image") && instinct.file.is_none());
+        let ana = from("Ana").unwrap();
+        assert!(ana.text.is_empty() && ana.file.is_some());
     }
 
     #[test]
@@ -608,6 +737,73 @@ mod tests {
         }
     }
 
+    fn voice(seconds: u32, mime: &str) -> Message {
+        let mut audio = AudioMessage::default();
+        audio.mimetype = Some(mime.into());
+        audio.seconds = Some(seconds);
+        audio.direct_path = Some("/v/voice".into());
+        audio.media_key = Some(vec![1; 32]);
+        audio.file_length = Some(900);
+        let mut message = Message::default();
+        message.audio_message = MessageField::some(audio);
+        message
+    }
+
+    fn paper(name: &str) -> Message {
+        let mut document = DocumentMessage::default();
+        document.file_name = Some(name.into());
+        document.direct_path = Some("/v/paper".into());
+        document.media_key = Some(vec![1; 32]);
+        document.caption = Some("read this".into());
+        let mut message = Message::default();
+        message.document_message = MessageField::some(document);
+        message
+    }
+
+    #[test]
+    fn files_enter_with_the_way_to_them_and_their_text() {
+        let me = || direct(Jid::pn(OWNER));
+        let got = receive(me(), voice(7, "audio/ogg; codecs=opus")).unwrap();
+        let file = got.file.unwrap();
+        assert_eq!(got.text, "");
+        assert_eq!((file.kind, file.seconds, file.size), (Kind::Voice, 7, 900));
+        assert_eq!(
+            (file.path.as_str(), file.app_info()),
+            ("/v/voice", MediaType::Audio)
+        );
+
+        let got = receive(me(), paper("Bill.pdf")).unwrap();
+        let file = got.file.unwrap();
+        assert_eq!(got.text, "read this");
+        assert_eq!((file.kind, file.ending.as_str()), (Kind::Document, "pdf"));
+        // A photo sent as a document is still encrypted as one.
+        let file = receive(me(), paper("me.PNG")).unwrap().file.unwrap();
+        assert_eq!(
+            (file.kind, file.app_info()),
+            (Kind::Photo, MediaType::Document)
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_opened_is_known_before_any_download() {
+        let (mut location, mut no_key) = (Message::default(), Message::default());
+        location.location_message = MessageField::some(Default::default());
+        no_key.image_message = MessageField::some(ImageMessage::default());
+        for message in [voice(7, "audio/mpeg"), paper("a.exe"), location, no_key] {
+            let got = receive(direct(Jid::pn(OWNER)), message).unwrap();
+            assert_eq!(got.file.unwrap().kind, Kind::Other);
+        }
+    }
+
+    #[test]
+    fn a_file_from_a_stranger_or_a_group_is_never_kept() {
+        let stranger = direct(Jid::pn("5531900000000"));
+        assert!(receive(stranger, paper("a.pdf")).is_none());
+        let mut group = direct(Jid::pn(OWNER));
+        group.is_group = true;
+        assert!(receive(group, paper("a.pdf")).is_none());
+    }
+
     fn receive_text(source: MessageSource) -> Option<Incoming> {
         receive(source, Message::text("hi"))
     }
@@ -620,6 +816,7 @@ mod tests {
             chat: format!("{OWNER}@s.whatsapp.net"),
             text: "hi".into(),
             quote: String::new(),
+            file: None,
         };
         assert_eq!(
             receive_text(direct(Jid::pn_device(OWNER, 7))),
