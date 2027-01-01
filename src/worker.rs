@@ -292,16 +292,18 @@ impl<M: Model, C: Channel> Worker<M, C> {
                 self.inbox.erase(&message.id)?;
             }
         }
+        // Before the answer to the browser, which ends its wait for a code.
+        let quote = self.harness.quotes(batch);
         if !owner {
-            return self.answer_message(first, batch).await;
+            return self.answer_message(first, batch, &quote).await;
         }
         let arrived = self.inbox.arrived_at(&first.id)?;
         let note = match self.harness.decide(&text, arrived)? {
             Decision::Answer(text) => return Ok(vec![(first.chat.clone(), text)]),
             Decision::Cancelled(note) => note,
-            Decision::None => return self.answer_message(first, batch).await,
+            Decision::None => return self.answer_message(first, batch, &quote).await,
         };
-        let mut sends = self.answer_message(first, batch).await?;
+        let mut sends = self.answer_message(first, batch, &quote).await?;
         // Only the owner may read the note: other chats can be in the list.
         match sends.iter_mut().find(|(chat, _)| *chat == first.chat) {
             Some((_, text)) => *text = format!("{note}\n\n{text}"),
@@ -315,6 +317,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         &mut self,
         first: &Incoming,
         batch: &[Incoming],
+        quote: &str,
     ) -> Result<Vec<(String, String)>> {
         let person = &first.person;
         let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
@@ -328,7 +331,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
         if let Some(Command::Instinct(task)) = command {
             return self.give_task(person, here, task);
         }
-        let answer = self.harness.handle(person, &text).await;
+        let answer = self.harness.handle_reply(person, &text, quote).await;
         if command == Some(Command::Forget) {
             self.inbox.forget(person)?;
         }
@@ -422,6 +425,7 @@ mod tests {
 
     use super::*;
     use crate::contacts::tests::contact;
+    use crate::desk;
     use crate::harness::tests::{FakeBrowser, FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from};
     use crate::memory::NewFact;
@@ -948,6 +952,31 @@ mod tests {
             assert_eq!(acts.borrow()[1], "Click(\"e4\")");
         })
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quote_reaches_the_model_except_while_a_code_is_expected() {
+        let mut w = ready_worker(FakeChannel::default()).await;
+        let model_saw = |w: &Worker<FakeModel, FakeChannel>, text: &str| {
+            let calls = serde_json::to_string(&*w.harness.model.calls.borrow()).unwrap();
+            calls.contains(text)
+        };
+        for (id, quote, state, seen) in [
+            ("1", "a walrus", desk::State::Closed, true),
+            ("2", "your code is 482913", desk::State::Code, false),
+        ] {
+            w.harness.desk.state = state;
+            w.inbox
+                .add(&Incoming {
+                    chat: "owner".into(),
+                    text: "what is this?".into(),
+                    quote: quote.into(),
+                    ..message(id)
+                })
+                .unwrap();
+            steps(&mut w).await;
+            assert_eq!(model_saw(&w, quote), seen, "{quote}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
