@@ -15,6 +15,9 @@ use crate::tasks::{Kind, Task, unix_now};
 
 const APOLOGY: &str = "I could not answer now. Try again in a little while.";
 
+const SECRET_LEFT: &str = "I used your password or code, but a copy is still in the database \
+    log on the bot's computer. I will keep trying to erase it.";
+
 /// Insisting while WhatsApp refuses messages is what turns a restriction into a ban.
 const MAX_FAILURES: u32 = 3;
 
@@ -48,6 +51,8 @@ pub struct Worker<M: Model, C: Channel> {
     pub reports: UnboundedReceiver<Report>,
     /// Failed sends in a row.
     pub failures: u32,
+    /// An erased password or code is still in the log of the database.
+    pub secret_in_log: bool,
 }
 
 impl<M: Model, C: Channel> Worker<M, C> {
@@ -65,7 +70,10 @@ impl<M: Model, C: Channel> Worker<M, C> {
         }
     }
 
-    fn recover(&self) -> Result<()> {
+    fn recover(&mut self) -> Result<()> {
+        // The bot may have died before it emptied the log.
+        self.secret_in_log = true;
+        self.clean_log()?;
         let cut = self.harness.tasks.recover(unix_now()?)?;
         if cut > 0 {
             eprintln!("{cut} interrupted task(s): the owner will be told");
@@ -77,8 +85,16 @@ impl<M: Model, C: Channel> Worker<M, C> {
         Ok(())
     }
 
+    fn clean_log(&mut self) -> Result<()> {
+        if self.secret_in_log {
+            self.secret_in_log = !self.inbox.empty_log()?;
+        }
+        Ok(())
+    }
+
     /// Sends one task or answers one person. Returns false when there is nothing to do.
     async fn step(&mut self) -> Result<bool> {
+        self.clean_log()?;
         self.harness.queue_summary(unix_now()?)?;
         if let Ok(report) = self.reports.try_recv() {
             self.tell(report).await?;
@@ -95,16 +111,58 @@ impl<M: Model, C: Channel> Worker<M, C> {
         // Still pending until the send starts, so a crash here just redoes the work.
         let batch = self.collect(&first).await?;
         self.channel.ready().await;
+        // Before it is used.
+        let left_in_log = self.erase_secrets(&first, &batch)?;
         let mut sends = self.answer(&first, &batch).await?;
         // What the browser does is told when it is done.
         sends.retain(|(_, text)| !text.is_empty());
+        self.send_answers(&first, &batch, &sends).await?;
+        // Apart from the answers: its fate says nothing about a preview.
+        if left_in_log && first.person == Person::Owner {
+            self.warn_secret_left(&first.chat).await?;
+        }
+        Ok(true)
+    }
+
+    /// Erases the batch if it has a password or a code, whoever wrote it.
+    /// Returns true when a copy is still in the log of the database.
+    fn erase_secrets(&mut self, first: &Incoming, batch: &[Incoming]) -> Result<bool> {
+        let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
+        let text = texts.join("\n");
+        let owner = first.person == Person::Owner;
+        if !(is_login(&text) || owner && self.harness.is_code(&text)) {
+            return Ok(false);
+        }
+        let mut left = false;
+        for message in batch {
+            left |= !self.inbox.erase(&message.id)?;
+        }
+        if left {
+            eprintln!("a secret is still in the log of the database: will try again");
+            self.secret_in_log = true;
+        }
+        Ok(left)
+    }
+
+    async fn warn_secret_left(&mut self, chat: &str) -> Result<()> {
+        self.pause().await?;
+        self.channel.ready().await;
+        self.deliver(chat, SECRET_LEFT).await?;
+        self.check_failures()
+    }
+
+    async fn send_answers(
+        &mut self,
+        first: &Incoming,
+        batch: &[Incoming],
+        sends: &[(String, String)],
+    ) -> Result<()> {
         if sends.is_empty() {
-            self.set_state(&batch, State::Completed)?;
-            return Ok(true);
+            return self.set_state(batch, State::Completed);
         }
 
         self.channel.ready().await;
-        self.set_state(&batch, State::Sending)?;
+        self.set_state(batch, State::Sending)?;
         let mut state = State::Completed;
         let mut lost = Vec::new();
         for (index, (chat, text)) in sends.iter().enumerate() {
@@ -124,9 +182,9 @@ impl<M: Model, C: Channel> Worker<M, C> {
                 _ => self.harness.preview_lost()?,
             }
         }
-        self.set_state(&batch, state)?;
+        self.set_state(batch, state)?;
         self.check_failures()?;
-        if let Some(asker) = self.asker(&first)? {
+        if let Some(asker) = self.asker(first)? {
             for (_, text) in lost.into_iter().filter(|(chat, _)| **chat != asker) {
                 self.pause().await?;
                 self.channel.ready().await;
@@ -135,8 +193,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
                 self.deliver(&asker, &notice).await?;
             }
         }
-        self.check_failures()?;
-        Ok(true)
+        self.check_failures()
     }
 
     /// Passes on what the browser's operator says.
@@ -285,13 +342,7 @@ impl<M: Model, C: Channel> Worker<M, C> {
     ) -> Result<Vec<(String, String)>> {
         let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
         let text = texts.join("\n");
-        // Before it is used, and whoever wrote it.
         let owner = first.person == Person::Owner;
-        if is_login(&text) || (owner && self.harness.is_code(&text)) {
-            for message in batch {
-                self.inbox.erase(&message.id)?;
-            }
-        }
         // Before the answer to the browser, which ends its wait for a code.
         let quote = self.harness.quotes(batch);
         if !owner {
@@ -427,7 +478,7 @@ mod tests {
     use crate::contacts::tests::contact;
     use crate::desk;
     use crate::harness::tests::{FakeBrowser, FakeModel, TRUSTED, harness};
-    use crate::inbox::tests::{TempDb, message, message_from};
+    use crate::inbox::tests::{TempDb, message, message_from, reader, written};
     use crate::memory::NewFact;
     use crate::operator::tests::operator;
     use crate::pacer::tests::pacer;
@@ -476,6 +527,7 @@ mod tests {
             pacer: pacer(path, 100, 100),
             reports: tokio::sync::mpsc::unbounded_channel().1,
             failures: 0,
+            secret_in_log: false,
         }
     }
 
@@ -1028,6 +1080,91 @@ mod tests {
             // Also from someone who may not use it.
             says(w, contact("1", "Ana"), "ana", "my /login joe walrus").await;
             assert_eq!(w.inbox.text("ana my /login joe walrus"), "");
+        })
+        .await;
+    }
+
+    const PASSWORD: &str = "walruswalrus";
+
+    /// A worker on a real file, with a password message that the owner or a contact just sent.
+    fn given_a_password(file: &TempDb, who: Person) -> Worker<FakeModel, FakeChannel> {
+        let w = worker(&file.0, FakeModel::default(), FakeChannel::default());
+        w.inbox.never_wait();
+        let mut m = message_from(who, "secret");
+        m.text = format!("/login joe {PASSWORD}");
+        w.inbox.add(&m).unwrap();
+        w
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_secret_that_cannot_be_erased_yet_is_told_to_the_owner() {
+        let file = TempDb::new("worker-dirty");
+        let mut w = given_a_password(&file, Person::Owner);
+        let _reader = reader(&file.0);
+        steps(&mut w).await;
+        let first = sent(&w);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert_eq!(first[1].0, "chat");
+        assert!(first[1].1.contains("database log"), "{first:?}");
+        assert!(first.iter().all(|(_, text)| !text.contains(PASSWORD)));
+        assert_eq!(w.inbox.state("secret"), "completed");
+
+        w.inbox.add(&message("next")).unwrap();
+        steps(&mut w).await;
+        assert_eq!(sent(&w), pairs(&[("chat", "answer 1")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_is_emptied_once_nobody_reads() {
+        let file = TempDb::new("worker-retry");
+        let mut w = given_a_password(&file, Person::Owner);
+        let reader = reader(&file.0);
+        steps(&mut w).await;
+        assert!(written(&file.0, PASSWORD));
+        drop(reader);
+        assert!(!w.step().await.unwrap());
+        assert!(!written(&file.0, PASSWORD));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_empties_the_log_that_was_left_behind() {
+        let file = TempDb::new("worker-left");
+        let mut w = given_a_password(&file, Person::Owner);
+        let reader = reader(&file.0);
+        // As if the bot had died right after erasing.
+        let _ = w.inbox.erase("secret");
+        w.recover().unwrap();
+        assert!(written(&file.0, PASSWORD));
+        drop(reader);
+        assert!(!w.step().await.unwrap());
+        assert!(!written(&file.0, PASSWORD));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_contact_s_secret_is_not_announced() {
+        let file = TempDb::new("worker-contact-dirty");
+        let mut w = given_a_password(&file, contact("1", "Ana"));
+        let _reader = reader(&file.0);
+        steps(&mut w).await;
+        let only_the_answer = [("chat", "Only my owner can use that command.")];
+        assert_eq!(sent(&w), pairs(&only_the_answer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_hears_of_the_log_even_with_nothing_else_to_say() {
+        let file = TempDb::new("worker-code-dirty");
+        let asks = [("login", json!({})), ("code", json!({ "element": "e1" }))];
+        with_operator(FakeBrowser::default(), &asks, async |w| {
+            hears(w).await;
+            says(w, Person::Owner, "owner", "/login joe walrus Pass").await;
+            hears(w).await;
+            w.inbox = Inbox::open(&file.0).unwrap();
+            w.inbox.never_wait();
+            let _reader = reader(&file.0);
+            says(w, Person::Owner, "owner", "482913").await;
+            // The code itself gets no answer: what follows is the browser's report.
+            let sent = sent(w);
+            assert!(sent[0].1.contains("database log"), "{sent:?}");
         })
         .await;
     }

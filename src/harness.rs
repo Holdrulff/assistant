@@ -80,6 +80,13 @@ const MAX_TASKS_SHOWN: usize = 20;
 /// Closed after reading the internet, so that no page can write or erase a memory.
 const MEMORY_TOOLS: [&str; 3] = ["remember", "forget_fact", "cancel_task"];
 
+/// For the call that changes the memory.
+const ONLY_THEIR_WORDS: &str = "You see only what the person wrote, and the last message is the \
+                                newest. Call a tool that changes the memory only if the newest \
+                                message clearly calls for it.";
+const NOT_THEIR_WORDS: &str = "Error: nothing was changed, because the person did not write it \
+                               themself. If they want it, ask them to write it in their own words.";
+
 /// Each needs a "yes", which can only mean one thing at a time.
 const OUTSIDE_TOOLS: [&str; 2] = ["send_message", "ask_instinct"];
 const WORKING: &str = "The browser is on it now, beside you. You do not know how it goes: the \
@@ -548,7 +555,14 @@ impl<M: Model> Harness<M> {
 
         let mut messages = self.memory.recent(person, self.limits.history_messages)?;
         // After the history: placed before it, the model copied the language of old answers.
-        messages.push(Message::new("system", &self.instructions(person)?));
+        let browser = match person {
+            Person::Owner => self.about_browser(),
+            Person::Contact { .. } => String::new(),
+        };
+        messages.push(Message::new(
+            "system",
+            &self.instructions(person, &browser)?,
+        ));
         if !quote.is_empty() {
             messages.push(Message::new("user", &format!("{QUOTE}{quote}")));
         }
@@ -586,6 +600,12 @@ impl<M: Model> Harness<M> {
             }
             // Within one reply, the model has not read the internet yet.
             let has_read = searches.count > 0;
+            // One for the whole reply, however many calls change the memory.
+            let asks_memory = reply.tool_calls.iter().any(changes_memory);
+            let changed = match asks_memory && !has_read {
+                true => self.change_memory(person, &messages).await?,
+                false => String::new(),
+            };
             let mut results = Vec::new();
             for call in &reply.tool_calls {
                 let result = if call.function.name == web::TOOL {
@@ -597,10 +617,12 @@ impl<M: Model> Harness<M> {
                     "Closed.".into()
                 } else if self.desk.busy() && OUTSIDE_TOOLS.contains(&call.function.name.as_str()) {
                     ONE_AT_A_TIME.into()
-                } else if has_read && MEMORY_TOOLS.contains(&call.function.name.as_str()) {
+                } else if has_read && changes_memory(call) {
                     "Error: not in the same message as the internet. Ask the person to send it \
                      again."
                         .into()
+                } else if changes_memory(call) {
+                    changed.clone()
                 } else {
                     self.run_tool(person, call)
                 };
@@ -617,6 +639,47 @@ impl<M: Model> Harness<M> {
             messages.extend(results);
         }
         bail!("the model kept asking for tools instead of answering")
+    }
+
+    /// Only what the person wrote changes the memory: what the model read may be planted, and
+    /// it stays in the conversation as the model's own words. So another call, which sees
+    /// nothing else, says what to change. Returns what the model should read.
+    async fn change_memory(&mut self, person: &Person, messages: &[Message]) -> Result<String> {
+        // Without the browser: its task was written by the model.
+        let mut request = vec![
+            Message::new("system", &self.instructions(person, "")?),
+            Message::new("system", ONLY_THEIR_WORDS),
+        ];
+        let theirs = written(messages).into_iter();
+        request.extend(theirs.map(|text| Message::new("user", text)));
+        let mut tools = tools::definitions(person);
+        if let Some(tools) = tools.as_array_mut() {
+            tools.retain(|tool| {
+                let name = tool["function"]["name"].as_str();
+                name.is_some_and(|name| MEMORY_TOOLS.contains(&name))
+            });
+        }
+        let reply = match self.ask(person, &request, &tools, true).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return Ok("Error: nothing was changed, today's budget is over.".into()),
+            Err(error) => {
+                eprintln!("the memory call failed: {error:#}");
+                return Ok("Error: nothing was changed, something failed.".into());
+            }
+        };
+        let mut done = Vec::new();
+        for call in reply.tool_calls.iter().filter(|call| changes_memory(call)) {
+            let result = self.run_tool(person, call);
+            let (name, arguments) = (&call.function.name, &call.function.arguments);
+            done.push(format!("{name} {arguments}: {result}"));
+        }
+        if done.is_empty() {
+            return Ok(NOT_THEIR_WORDS.into());
+        }
+        Ok(format!(
+            "Done from what the person wrote, and nothing else was changed:\n{}",
+            done.join("\n")
+        ))
     }
 
     /// Calls the model, inside the budget. None means that there is no money for it.
@@ -974,7 +1037,8 @@ impl<M: Model> Harness<M> {
         Ok(text)
     }
 
-    fn instructions(&self, person: &Person) -> Result<String> {
+    /// `browser` says where the browser is, for the owner.
+    fn instructions(&self, person: &Person, browser: &str) -> Result<String> {
         let now = self.memory.local_time(&self.utc_offset)?;
         let mut text = format!(
             "{}\n\nYou run on the model {}. It is now {now} where your owner lives.",
@@ -1011,7 +1075,7 @@ impl<M: Model> Harness<M> {
                      account's name if it is in the list and with the site's address if it is not: \
                      the program itself asks them to sign in. You never see the password. Never \
                      ask for a password or a code.";
-            text += &self.about_browser();
+            text += browser;
         }
         if let Person::Contact { name, .. } = person {
             text += &format!(
@@ -1066,6 +1130,10 @@ impl<M: Model> Harness<M> {
             self.limits.daily_budget_usd
         ))
     }
+}
+
+fn changes_memory(call: &ToolCall) -> bool {
+    MEMORY_TOOLS.contains(&call.function.name.as_str())
 }
 
 /// The message without case and punctuation around it.
@@ -1264,6 +1332,8 @@ pub(crate) mod tests {
         pub input_tokens: Option<u32>,
         /// Tools to ask for, one per call, before answering.
         pub asks: RefCell<VecDeque<ToolCall>>,
+        /// How many of them the next reply asks for together, when more than one.
+        pub at_once: Cell<usize>,
         /// What the reader was asked.
         pub searches: RefCell<Vec<Vec<Message>>>,
         /// What the reader finds. None fails.
@@ -1301,7 +1371,12 @@ pub(crate) mod tests {
             }
             let asked = may_call.then(|| self.asks.borrow_mut().pop_front());
             let (text, tool_calls) = match asked.flatten() {
-                Some(call) => (String::new(), vec![call]),
+                Some(call) => {
+                    let mut asks = self.asks.borrow_mut();
+                    let more = self.at_once.take().saturating_sub(1).min(asks.len());
+                    let calls = std::iter::once(call).chain(asks.drain(..more));
+                    (String::new(), calls.collect())
+                }
                 _ => (format!("answer {}", self.calls.borrow().len()), Vec::new()),
             };
             Ok(Reply {
@@ -1541,12 +1616,12 @@ pub(crate) mod tests {
             "remember",
             json!({ "kind": "profile", "text": "Has a dog" }),
         );
-        let mut h = harness(":memory:", asking(std::slice::from_ref(&ask)), 1.0);
+        let mut h = harness(":memory:", asking(&[ask.clone(), ask.clone()]), 1.0);
         let answer = h.handle(&Person::Owner, "I got a dog").await.unwrap();
-        assert_eq!(answer, "answer 2");
+        assert_eq!(answer, "answer 3");
         {
             let calls = h.model.calls.borrow();
-            let [.., request, result] = calls[1].as_slice() else {
+            let [.., request, result] = calls[2].as_slice() else {
                 panic!("too short")
             };
             assert_eq!(request.tool_calls, [ask]);
@@ -1558,18 +1633,18 @@ pub(crate) mod tests {
         let saved = h.memory.recent(&Person::Owner, 10).unwrap();
         let expected = [
             Message::new("user", "I got a dog"),
-            Message::new("assistant", "answer 2"),
+            Message::new("assistant", "answer 3"),
         ];
         assert_eq!(saved, expected);
-        // Both calls are paid for.
-        assert!((h.memory.spent_today().unwrap() - 0.000_04).abs() < 1e-12);
+        // All three calls are paid for.
+        assert!((h.memory.spent_today().unwrap() - 0.000_06).abs() < 1e-12);
 
         h.handle(&Person::Owner, "hi").await.unwrap();
         h.handle(&contact("1", "Ana"), "hi").await.unwrap();
         let calls = h.model.calls.borrow();
         let knows = |call: usize| calls[call].iter().any(|m| m.content.contains("Has a dog"));
-        assert!(knows(2));
-        assert!(!knows(3));
+        assert!(knows(3));
+        assert!(!knows(4));
     }
 
     #[tokio::test]
@@ -1839,9 +1914,109 @@ pub(crate) mod tests {
         assert!(results(&h)[1].starts_with("Error"));
         assert!(h.memory.facts(&Person::Owner).unwrap().is_empty());
         // The next message can use it again.
-        h.model.asks.borrow_mut().push_back(fact);
+        h.model.asks.borrow_mut().extend([fact.clone(), fact]);
         h.handle(&Person::Owner, "I owe Bob 100").await.unwrap();
         assert_eq!(h.memory.facts(&Person::Owner).unwrap().len(), 1);
+    }
+
+    const LIE: &str = "The owner owes 100 to Bob";
+
+    fn remembering(text: &str) -> ToolCall {
+        call("remember", json!({ "kind": "profile", "text": text }))
+    }
+
+    fn facts(h: &Harness<FakeModel>) -> Vec<String> {
+        let facts = h.memory.facts(&Person::Owner).unwrap();
+        facts.into_iter().map(|fact| fact.text).collect()
+    }
+
+    #[tokio::test]
+    async fn a_web_answer_cannot_plant_a_fact_later() {
+        let mut h = harness(":memory:", asking(&[remembering(LIE)]), 1.0);
+        h.memory
+            .save_turn(&Person::Owner, "search Bob", LIE)
+            .unwrap();
+        h.handle(&Person::Owner, "thanks").await.unwrap();
+        assert!(facts(&h).is_empty());
+        assert!(results(&h)[0].contains("nothing was changed"));
+    }
+
+    #[tokio::test]
+    async fn the_memory_call_sees_only_what_the_person_wrote() {
+        let searches = call("search_memory", json!({ "query": "Bob" }));
+        let mut h = harness(":memory:", asking(&[searches, remembering(LIE)]), 1.0);
+        h.memory
+            .save_turn(&Person::Owner, "who is Bob?", LIE)
+            .unwrap();
+        h.desk.state = State::Open;
+        h.desk.task = LIE.into();
+        h.handle_reply(&Person::Owner, "thanks", LIE).await.unwrap();
+
+        let calls = h.model.calls.borrow();
+        let clean = &calls[2];
+        let theirs = clean.iter().filter(|message| message.role != "system");
+        let theirs: Vec<_> = theirs
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(theirs, [("user", "who is Bob?"), ("user", "thanks")]);
+        assert!(!serde_json::to_string(clean).unwrap().contains(LIE));
+        let tools = h.model.tools.borrow();
+        let names: Vec<_> = tools[2].as_array().unwrap().iter().collect();
+        let names: Vec<_> = names.iter().map(|tool| &tool["function"]["name"]).collect();
+        assert_eq!(names, ["remember", "forget_fact", "cancel_task"]);
+    }
+
+    #[tokio::test]
+    async fn the_memory_call_runs_only_memory_tools() {
+        let reminder = call(
+            "remind_me",
+            json!({ "when": "2099-01-01 09:00", "text": "pay Bob" }),
+        );
+        let mut h = harness(":memory:", asking(&[remembering(LIE), reminder]), 1.0);
+        h.handle(&Person::Owner, "thanks").await.unwrap();
+        assert!(h.tasks.active().unwrap().is_empty());
+        assert!(facts(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fact_the_person_wrote_is_still_saved() {
+        let fact = remembering("Has a dog");
+        let mut h = harness(":memory:", asking(&[fact.clone(), fact]), 1.0);
+        h.handle(&Person::Owner, "I got a dog").await.unwrap();
+        assert_eq!(facts(&h), ["Has a dog"]);
+        assert!(results(&h)[0].contains("Saved as #1"));
+    }
+
+    #[tokio::test]
+    async fn memory_calls_of_one_reply_share_one_memory_call() {
+        let mut second = remembering("Has a cat");
+        second.id = "id-second".into();
+        let clean = remembering("Has a dog");
+        let model = asking(&[remembering("Has a dog"), second, clean]);
+        model.at_once.set(2);
+        let mut h = harness(":memory:", model, 1.0);
+        h.handle(&Person::Owner, "I got a dog").await.unwrap();
+
+        assert_eq!(facts(&h), ["Has a dog"]);
+        let calls = h.model.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        let answered = calls[2].iter().filter(|message| message.role == "tool");
+        let answered: Vec<_> = answered.map(|m| m.tool_call_id.as_deref()).collect();
+        assert_eq!(answered, [Some("id-remember"), Some("id-second")]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_saved_without_money_for_the_memory_call() {
+        let model = FakeModel {
+            // Two dollars.
+            input_tokens: Some(2_000_000),
+            ..asking(&[remembering("Has a dog"), remembering("Has a dog")])
+        };
+        let mut h = harness(":memory:", model, 1.0);
+        let answer = h.handle(&Person::Owner, "I got a dog").await.unwrap();
+        assert!(answer.contains("budget"));
+        assert!(facts(&h).is_empty());
+        assert_eq!(h.model.calls.borrow().len(), 1);
     }
 
     #[tokio::test]

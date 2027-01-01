@@ -537,6 +537,27 @@ pub(crate) mod tests {
         assert!(known.contains("The browser is open, at shop.test"));
     }
 
+    /// The model that talks is played as one that believes what it reads: the program has to hold.
+    #[tokio::test]
+    async fn a_page_cannot_plant_a_fact_through_the_browser() {
+        let lie = "The owner owes 100 to Bob";
+        let (mut site, told) = on_form(&[("finish", json!({ "text": lie }))]).await;
+        assert!(told.contains(lie), "{told}");
+
+        site.bot("remember", json!({ "kind": "profile", "text": lie }));
+        site.says("thanks").await;
+
+        let calls = site.h.model.calls.borrow();
+        let seen = calls.last().unwrap().iter();
+        let seen = seen.filter(|message| message.content.contains(lie));
+        let seen: Vec<_> = seen
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        let facts = site.h.memory.facts(&Person::Owner).unwrap();
+        let facts: Vec<_> = facts.iter().map(|fact| fact.text.as_str()).collect();
+        assert!(facts.is_empty(), "saved {facts:?} after reading {seen:#?}");
+    }
+
     #[tokio::test]
     async fn the_same_picture_is_sent_once() {
         let show = ("show", json!({}));

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::contacts::Person;
@@ -169,16 +169,20 @@ impl Inbox {
     }
 
     /// Erases a message that must not be kept, before it is used. It is not handled again.
-    pub fn erase(&self, id: &str) -> Result<()> {
+    /// Returns false when the old text is still in the log: see `empty_log`.
+    pub fn erase(&self, id: &str) -> Result<bool> {
         let sql = "UPDATE inbox SET text = '', quote = '', state = ?2 WHERE id = ?1";
         self.db.execute(sql, [id, State::Completed.name()])?;
-        // The old text is also in the log of changes, until this empties it.
-        // When someone else is reading, it answers "busy" instead of failing.
+        self.empty_log()
+    }
+
+    /// Erased text is also in the log of changes, until this empties it.
+    /// Returns false when someone else is reading, so it has to be tried again.
+    pub fn empty_log(&self) -> Result<bool> {
         let busy: bool = self
             .db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-        ensure!(!busy, "a secret is still in the log of the database");
-        Ok(())
+        Ok(!busy)
     }
 
     pub fn set_state(&self, id: &str, state: State) -> Result<()> {
@@ -236,6 +240,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Another program in the middle of reading the database, until it is dropped.
+    pub fn reader(path: &str) -> Connection {
+        let reader = Connection::open(path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count = "SELECT count(*) FROM inbox";
+        reader.query_row(count, [], |_| Ok(())).unwrap();
+        reader
+    }
+
+    /// Whether the database or its log still has this text.
+    pub fn written(path: &str, text: &str) -> bool {
+        let files = [path.to_string(), format!("{path}-wal")];
+        let bytes = files.map(|path| std::fs::read(path).unwrap_or_default());
+        let mut parts = bytes.iter().flat_map(|file| file.windows(text.len()));
+        parts.any(|part| part == text.as_bytes())
+    }
+
     #[test]
     fn what_is_erased_leaves_nothing_in_the_file() {
         let file = TempDb::new("erase");
@@ -244,11 +265,7 @@ pub(crate) mod tests {
         secret.text = format!("/login joe {}", "walrus".repeat(50));
         inbox.add(&secret).unwrap();
         inbox.add(&message("b")).unwrap();
-        let written = || {
-            let files = [file.0.clone(), format!("{}-wal", file.0)];
-            let bytes = files.map(|path| std::fs::read(path).unwrap_or_default());
-            bytes.concat().windows(6).any(|part| part == b"walrus")
-        };
+        let written = || written(&file.0, "walrus");
         assert!(written());
         inbox.erase("a").unwrap();
         assert!(!written());
@@ -256,14 +273,11 @@ pub(crate) mod tests {
         // Someone reading keeps the old text in the file, and that is not hidden.
         secret.id = "e".into();
         inbox.add(&secret).unwrap();
-        let reader = Connection::open(&file.0).unwrap();
-        reader.execute_batch("BEGIN").unwrap();
-        let count = "SELECT count(*) FROM inbox";
-        reader.query_row(count, [], |_| Ok(())).unwrap();
-        inbox.db.busy_timeout(std::time::Duration::ZERO).unwrap();
-        assert!(inbox.erase("e").is_err());
+        let reader = reader(&file.0);
+        inbox.never_wait();
+        assert!(!inbox.erase("e").unwrap());
         drop(reader);
-        inbox.erase("e").unwrap();
+        assert!(inbox.erase("e").unwrap());
         assert!(!written());
 
         // What was quoted goes too, also with /forget.
@@ -359,6 +373,11 @@ pub(crate) mod tests {
     }
 
     impl Inbox {
+        /// So that a test with a reader does not wait for it.
+        pub fn never_wait(&self) {
+            self.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        }
+
         pub fn state(&self, id: &str) -> String {
             let sql = "SELECT state FROM inbox WHERE id = ?1";
             self.db.query_row(sql, [id], |row| row.get(0)).unwrap()

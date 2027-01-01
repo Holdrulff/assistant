@@ -12,8 +12,9 @@ What comes after memory. Each batch has its own spec, and nothing is built befor
 | [6. GitHub and code](batch-6-code.md) | It fixes something and opens a pull request | GitHub token | The "yes" of 1, the workspace of 4 |
 | [7. Instagram](batch-7-instagram.md) | Not defined yet | Meta app, professional account | A purpose |
 | [8. A browser](batch-8-browser.md) | It reads pages DeepSeek cannot open, acts on sites and signs in to my accounts | None | The reader of 2, the "yes" of 1 |
+| [9. Several models](batch-9-models.md) | I choose the model of our conversation, and another one takes over when it fails | NVIDIA key, free and only for my own conversation | - |
 
-Batches 1, 2 and 8 are done. The browser was batch 7 until 1 January 2027, when the workspace became batch 4: older pull requests use the old numbers.
+Batches 1, 2 and 8 are done. Batch 9 needs none of the others, and can come next. The browser was batch 7 until 1 January 2027, when the workspace became batch 4: older pull requests use the old numbers.
 
 **Why this order:** batch 1 builds the "yes" that everything with an outside effect needs. Batch 2 builds the safe way of reading what strangers wrote. Batch 3 brings files in and out, and batch 4 works on them. The later ones reuse both. The most private data and the most powerful tools come last.
 

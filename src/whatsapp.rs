@@ -89,6 +89,7 @@ pub async fn run(
         pacer: Pacer::open(db_path, per_hour, per_day)?,
         reports,
         failures: 0,
+        secret_in_log: false,
     };
 
     tokio::select! {
