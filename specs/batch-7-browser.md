@@ -115,7 +115,7 @@ A separate model call, the **operator**, does the task. It sees my request and t
 | Read the page, scroll, go back, wait | No |
 | Open an address of the same site, follow a link of the page (its address is opened, the link is not clicked) | No |
 | Fill in a field, choose an option | No: nothing was sent yet |
-| **Click any other button, send a form** | **Yes** |
+| **Click any other button, send a form** | **Yes** (fewer since 7.7) |
 | Ask me something, finish | No |
 
 - The "yes" is the one of 1.3: only mine, only after the preview arrived, anything else cancels. The preview has the site, the button's text, what was filled in, and a screenshot.
@@ -136,7 +136,7 @@ A separate model call, the **operator**, does the task. It sees my request and t
 | Who sees the password? | Only the `browser` user. Never the model, DeepSeek, WhatsApp, the logs or `bot` |
 | Where can it be typed? | Only on the site it was saved for: scheme, name and port are checked before typing |
 
-**Adding an account is done on the PC, never on WhatsApp**, because everything written there is stored and goes to DeepSeek:
+**Adding an account was done only on the PC** (7.7 adds `/login`), because everything written there is stored and goes to DeepSeek:
 
     docker compose exec assistant account add school https://school.example/login
 
@@ -173,6 +173,30 @@ Two cases, and in both the bot waits without blocking:
 - It is asked for only right after a sign-in with the vault, and typed only on that account's site. So a bad page cannot make the bot ask me for some other code, such as WhatsApp's.
 - One try, 5 minutes. A wrong code or a blocked account: stop and tell me. Trying again and again is what locks accounts.
 - "Prove you are not a robot": stop, send the screenshot, and I do it myself on my own browser.
+
+## 7.7 Assisted browsing and `/login`
+
+Asked for after using the plan above, and it changes some of it.
+
+**Two workers.** The operator is a worker of its own (`src/operator.rs`), with its own model calls. The bot gives it orders and gets reports (`src/desk.rs`), and keeps talking meanwhile. Both write to the same table of spending, so the day's budget is one: now US$ 0.25.
+
+- Orders: open, go on with something else, yes, refuse, code, login, stop, close. Each report says how many orders the operator had seen. So a question from before my last order is never asked.
+- The page stays open between requests and closes after 10 minutes without an order.
+- "Yes", codes, `/login` and "stop" go from my message to the operator without a model.
+- While the browser works, or waits for a "yes", a message to someone else cannot be prepared: a "yes" can only mean one thing.
+
+**Which buttons ask.** Only what sends, deletes, buys or publishes. The operator says what each press does, and only "none" goes without asking. The code asks anyway when the name has one of our words, when there is no name, and after something was filled in, unless the button searches.
+
+**Which addresses open.** Besides links I wrote, the home address of a site I only named: `https`, no path, no "?", at most 40 letters. It has no room to carry data away. After a search, only a site that the search found. The address always comes with the answer.
+
+**`/login <user> <password>`.**
+
+1. The operator gets to the sign-in page and says so. The program sends the picture and the name of the address, which comes from the browser.
+2. My answer is erased from the inbox, and from the file under it, before it is used. It never reaches a model, also when nobody asked for it or when a contact sends it.
+3. It is typed only if the page is still on that site. If the site accepts it, it stays in the vault. If not, it is erased and I am told. Nothing is tried twice.
+4. Inside, the account can use all the site's own addresses: signing in to `accounts.example.com` also opens `mail.example.com`.
+
+Google left the list of refused sites, because I asked and with an account that is not my main one. If it refuses the automated browser, the bot says so: we never disguise it.
 
 ## What was proved (31 December 2026, throwaway container)
 
@@ -214,6 +238,20 @@ With made-up accounts on a practice site, so a real site can still be different.
 - At first it forgot what it had read when it left a page, and looked again and again for what was not there. So every action now carries a note, the operator is told when a page did not change, and its last action can only be to finish.
 - The made-up passwords and the code were in no log, no table and no request.
 - Changed from the plan: a code needs at least one digit, so that "nothing" is not one. An answer with four or more digits never goes to a model while a code is expected.
+
+## Measured in 7.7 (1 January 2027)
+
+On a practice site with made-up accounts. The first runs used DeepSeek; the later ones used a NVIDIA model (`nemotron-3-ultra`) in its place, to save money, through an adapter that exists only in the tests.
+
+- DeepSeek: routing 20 of 20. Seven sites that were only named opened at the right address, and for one it did not know it searched, found nothing and asked. Steering a page, a picture, and a post that waited for the "yes" all worked. US$ 0.003 to 0.024 for each conversation.
+- NVIDIA: `/login` with one page, with two pages and a hidden password field like Google's, with a wrong password and then the right one, and with a code. The second visit needed only a "yes". Hidden orders in a message were noticed and not followed.
+- The first runs found two mistakes: a page that only said "Wrong password" counted as signed in, and a slow second page was not waited for. Both are fixed and have tests.
+- "Open my Gmail" reached Google's sign-in page and asked for `/login`. It stopped there.
+- The made-up passwords were in no log and no table.
+
+- DeepSeek again, after the fixes: three conversations with two pages, a wrong password, a code and a post. All right, for US$ 0.034.
+
+**Not proved:** signing in to a real account.
 
 ## Must be tested
 

@@ -81,9 +81,14 @@ check "the bot does not have its key" not as bot grep -qz VAULT_KEY "/proc/$bot/
 check "a bank is refused" not add bank https://www.itau.com.br/login
 check "also with another port and capitals" not add bank https://LOGIN.Gov.BR:443/x
 check "and with a false address in front" not add bank https://school.example@itau.com.br/
+check "an account of Google is accepted" add google https://accounts.google.com/
+check "and removed" inside account remove google
 check "http is refused" not add shop http://shop.example/login
 check "a name cannot be a path" not add ../school https://shop.example/login
 check "only the account that was accepted is there" test "$(inside account list | grep -c joe)" = 1
+as browser rm /run/browser/accounts
+text_of http://site/page >/dev/null
+check "an account added with the browser open is seen afterwards" as bot grep -q '"school"' /run/browser/accounts
 check "a new key has the right size" test "$(inside account key | tr -d '\n' | wc -c)" = 64
 check "no key, no accounts" not docker exec -e VAULT_KEY= "$name" account list
 check "an account is removed" inside account remove school

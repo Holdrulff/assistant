@@ -1,32 +1,103 @@
 //! Acting on a site. A separate model call, the operator, sees only the task and the page. It
-//! has no memory, no history and none of our other tools, and every button needs the owner's
-//! "yes".
+//! has no memory, no history and none of our other tools. Buttons that send, delete, buy or
+//! publish need the owner's "yes".
 
-use std::time::Duration;
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
-use crate::browser::{Account, Action, Page, Session};
-use crate::contacts::Person;
-use crate::harness::Harness;
-use crate::llm::{Model, ToolCall};
+use crate::browser::{Account, Action, Browser, Page, Session};
+use crate::desk::State;
+use crate::llm::ToolCall;
 use crate::memory::Message;
 
 pub const TOOL: &str = "browse";
+pub const CLOSE: &str = "close_browser";
 
-// Limits of one task. Waiting for the owner does not count as work.
+/// For one request of the owner.
 const MAX_ACTIONS: usize = 15;
-const MAX_WORK: Duration = Duration::from_secs(120);
-const MAX_COST_USD: f64 = 0.03;
+
+/// Most things done that the operator is reminded of.
+const MAX_LOG: usize = 40;
 
 /// A code is good for less time than a "yes".
-const CODE_PATIENCE: i64 = 300;
+pub const CODE_PATIENCE: i64 = 300;
 
 const TEXT_FIELDS: &[&str] = &["textbox", "searchbox", "spinbutton", "combobox"];
+
+/// Sites whose accounts are never kept: whoever has one can take the rest.
+const NEVER: &str = include_str!("../container/never");
+
+/// Buttons with these words always need a "yes", whatever the model thinks of them. They can be
+/// part of a longer word: asking too often is the safe side.
+const SERIOUS: &[&str] = &[
+    "send",
+    "submit",
+    "post",
+    "publish",
+    "share",
+    "reply",
+    "buy",
+    "order",
+    "pay",
+    "checkout",
+    "purchase",
+    "book",
+    "delete",
+    "remove",
+    "erase",
+    "confirm",
+    "accept",
+    "agree",
+    "allow",
+    "subscribe",
+    "sign up",
+    "transfer",
+    "cancel",
+    "save",
+    "enviar",
+    "envie",
+    "publicar",
+    "postar",
+    "compartilhar",
+    "responder",
+    "comprar",
+    "compra",
+    "pagar",
+    "pedido",
+    "finalizar",
+    "concluir",
+    "reservar",
+    "excluir",
+    "apagar",
+    "deletar",
+    "remover",
+    "confirmar",
+    "aceitar",
+    "concordo",
+    "permitir",
+    "assinar",
+    "cadastrar",
+    "transferir",
+    "salvar",
+];
+
+/// Buttons that only look for something, even after filling in a field.
+const SEARCH: &[&str] = &[
+    "search",
+    "find",
+    "filter",
+    "buscar",
+    "pesquisar",
+    "procurar",
+    "filtrar",
+];
+
+const SIGN_IN_FAILED: &str = "the sign-in did not work, and I do not try again by myself. To use \
+                              another password, send: /login user password";
 
 const MAX_NOTE: usize = 1_000;
 
@@ -42,26 +113,26 @@ pub struct Browsing {
     /// Elements that were filled in.
     filled: Vec<String>,
     actions: usize,
-    worked: Duration,
-    cost: f64,
     waiting: Waiting,
     account: Option<Account>,
     /// Sites that belong to the account: where it signs in, and where that leads.
     sites: Vec<String>,
     /// The password was just typed, so the site may ask for a code.
     signing_in: bool,
-    /// Hidden from everything the operator reads.
-    code: Option<String>,
+    /// It came from /login just now, so nobody knows yet whether it is right.
+    new_password: bool,
+    /// Hidden from everything the operator and the owner read.
+    secrets: HashSet<String>,
+    /// The address that the task started on.
+    start: String,
+    /// The page of the last picture, until the owner asks for something else.
+    shown: Option<Page>,
     /// The last page the operator saw.
     seen: Option<Page>,
     /// Opened after the sign-in.
     first_page: Option<String>,
     /// What the owner has to read before answering.
     pub preview: String,
-    /// When they received it.
-    pub shown: Option<i64>,
-    /// The message that tells them the task was dropped. It is taken back if they answer.
-    pub notice: Option<i64>,
 }
 
 enum Waiting {
@@ -72,7 +143,6 @@ enum Waiting {
         url: String,
         lines: Vec<String>,
     },
-    Question(String),
     /// To sign in to the account.
     Account,
     /// The code the site sent the owner, and the field for it.
@@ -82,12 +152,22 @@ enum Waiting {
     },
     /// An approval on the owner's phone.
     Approval,
+    /// A user name and a password, for the site of this address. After a failure the form has to
+    /// be opened again.
+    Login {
+        url: String,
+        again: bool,
+    },
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    Done { answer: String, url: String },
-    Waits,
+    Done {
+        answer: String,
+        url: String,
+    },
+    /// With a picture of what it is about.
+    Waits(Option<Vec<u8>>),
 }
 
 /// Arguments of every action. Each one uses only some.
@@ -97,6 +177,7 @@ struct Asked {
     element: String,
     address: String,
     text: String,
+    effect: String,
     note: String,
 }
 
@@ -104,24 +185,28 @@ struct Asked {
 pub fn definition(accounts: &[Account]) -> Value {
     let mut definition = json!({ "type": "function", "function": {
         "name": TOOL,
-        "description": "Do something on one web site: click, fill in a form, go through several \
-                        pages. Only when your owner asks for that. To search or to read a page, \
-                        use web. Put everything for one site in one task.",
+        "description": "Have something done on a web site, in a browser that works beside you: open \
+                        a site, click, fill in, scroll, tell where it is, send a picture of it. Only \
+                        when your owner asks for it. To search or to read a page, use web. Without \
+                        url and account, it goes on with the page that is open.",
         "parameters": {
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "The whole task, in your owner's language, with everything \
-                                    that has to be filled in. Whoever does it knows nothing \
-                                    about this conversation.",
+                    "description": "What to do, in your owner's language, with everything that has to \
+                                    be filled in. Whoever does it knows nothing about this \
+                                    conversation. Put everything for one site in one task, and no \
+                                    address in it.",
                 },
                 "url": {
                     "type": "string",
-                    "description": "The link, exactly as your owner wrote it.",
+                    "description": "Only to go to another site: the link exactly as your owner wrote \
+                                    it or, if they only named the site, its home address, like \
+                                    https://www.example.com.",
                 },
             },
-            "required": ["task", "url"],
+            "required": ["task"],
         },
     }});
     if !accounts.is_empty() {
@@ -129,23 +214,29 @@ pub fn definition(accounts: &[Account]) -> Value {
             .iter()
             .map(|account| format!("{}: {}", account.name, site(&account.url)));
         let names: Vec<_> = accounts.iter().map(|account| &account.name).collect();
-        let parameters = &mut definition["function"]["parameters"];
-        parameters["properties"]["account"] = json!({
+        definition["function"]["parameters"]["properties"]["account"] = json!({
             "type": "string",
             "enum": names,
             "description": format!(
-                "Only when the task needs to be signed in: which of your owner's accounts. The url \
-                 is then optional. {}",
+                "Only when the task needs to be signed in to one of these sites. {}",
                 list.collect::<Vec<_>>().join("; ")
             ),
         });
-        parameters["required"] = json!(["task"]);
     }
     definition
 }
 
+/// Closes the browser.
+pub fn close_definition() -> Value {
+    json!({ "type": "function", "function": {
+        "name": CLOSE,
+        "description": "Close the browser, when your owner says they are done with it.",
+        "parameters": { "type": "object", "properties": {} },
+    }})
+}
+
 /// What the operator can do.
-fn actions(signing_in: bool) -> Value {
+fn actions(signing_in: bool, signed_in: bool) -> Value {
     let action = |name: &str, description: &str, arguments: &[(&str, &str)]| {
         let mut properties: serde_json::Map<_, _> = arguments
             .iter()
@@ -190,8 +281,16 @@ fn actions(signing_in: bool) -> Value {
         action("tick", "Tick a checkbox or a radio button.", &[element]),
         action(
             "click",
-            "Press a button. The program asks the person first.",
-            &[element],
+            "Press a button or another element. The program asks the person first if it sends, \
+             deletes, buys or publishes something.",
+            &[
+                element,
+                (
+                    "effect",
+                    "What pressing it does: none (only moves around or shows something), sends, \
+                     deletes, buys, publishes, changes or unsure.",
+                ),
+            ],
         ),
         action(
             "scroll",
@@ -207,7 +306,8 @@ fn actions(signing_in: bool) -> Value {
         ),
         action(
             "ask",
-            "Ask the person for something the task does not say.",
+            "Ask the person for something you were not told, and wait. Never for a user name or a \
+             password: login does that.",
             &[("text", "The question, in the task's language.")],
         ),
         action(
@@ -219,11 +319,25 @@ fn actions(signing_in: bool) -> Value {
             )],
         ),
     ];
+    if !signed_in {
+        actions.push(action(
+            "login",
+            "When the task needs the person's account and the page that asks for the user name is \
+             open: have the program ask them to sign in.",
+            &[],
+        ));
+    }
     if signing_in {
         actions.push(action(
             "code",
             "Get the code that the site sent to the person, and type it. You do not see it.",
             &[("element", "The number of the field for the code, like e5.")],
+        ));
+        actions.push(action(
+            "rejected",
+            "The page says that the user name or the password is wrong: have the program tell the \
+             person, who can send another.",
+            &[],
         ));
         actions.push(action(
             "approve",
@@ -242,22 +356,22 @@ impl Browsing {
             log: Vec::new(),
             filled: Vec::new(),
             actions: 0,
-            worked: Duration::ZERO,
-            cost: 0.0,
             waiting: Waiting::Nothing,
             account: None,
             sites: Vec::new(),
             signing_in: false,
-            code: None,
+            new_password: false,
+            secrets: HashSet::new(),
+            start: String::new(),
+            shown: None,
             seen: None,
             first_page: None,
             preview: String::new(),
-            shown: None,
-            notice: None,
         }
     }
 
-    pub async fn open(&self, url: &str) -> Result<()> {
+    pub async fn open(&mut self, url: &str) -> Result<()> {
+        self.start = url.into();
         self.session.act(Action::Open(url.into())).await
     }
 
@@ -268,12 +382,7 @@ impl Browsing {
         account: Account,
         first_page: Option<String>,
     ) -> Self {
-        let preview = format!(
-            "🔑 Sign in to *{}* ({}) and do this: {task}\n\nTo let me in, answer only \"yes\" or \
-             \"sim\". I ask again before each button.",
-            account.name,
-            site(&account.url)
-        );
+        let preview = sign_in_preview(&account, task);
         Self {
             sites: vec![site(&account.url)],
             account: Some(account),
@@ -284,27 +393,190 @@ impl Browsing {
         }
     }
 
-    pub fn waits_for_yes(&self) -> bool {
-        matches!(
-            self.waiting,
-            Waiting::Click { .. } | Waiting::Account | Waiting::Approval
-        )
-    }
-
-    pub fn waits_for_code(&self) -> bool {
-        matches!(self.waiting, Waiting::Code { .. })
-    }
-
-    /// Why this answer cannot be used as the code, if it cannot.
-    pub fn refuses_code(&self, text: &str, arrived: i64) -> Option<&'static str> {
-        let late = self.shown.is_some_and(|at| arrived > at + CODE_PATIENCE);
-        if code_in(text).is_none() {
-            Some("that was not only the code")
-        } else if late {
-            Some("the code took more than 5 minutes")
-        } else {
-            None
+    pub fn state(&self) -> State {
+        match self.waiting {
+            Waiting::Nothing => State::Open,
+            Waiting::Click { .. } | Waiting::Account | Waiting::Approval => State::Yes,
+            Waiting::Code { .. } => State::Code,
+            Waiting::Login { .. } => State::Login,
         }
+    }
+
+    /// The name of the address it is at.
+    pub fn site(&self) -> String {
+        site(self.seen.as_ref().map_or(&self.start, |page| &page.url))
+    }
+
+    /// A new request has its own limits.
+    pub fn renew(&mut self) {
+        self.actions = 0;
+        self.shown = None;
+    }
+
+    /// Something else the owner wants.
+    pub fn said(&mut self, text: &str) {
+        self.waiting = Waiting::Nothing;
+        self.task = text.into();
+        self.log.push(format!("The person now says: {text}"));
+        self.actions = 0;
+    }
+
+    /// Returns whether there is nothing left to do here.
+    pub fn refused(&mut self) -> bool {
+        self.log
+            .push("The person did not agree, so it was NOT done".into());
+        self.drop_question()
+    }
+
+    /// Returns whether there is nothing left to do here.
+    pub fn stopped(&mut self) -> bool {
+        self.log.push("The person told you to stop".into());
+        self.drop_question()
+    }
+
+    /// An account they did not agree to is not used.
+    fn drop_question(&mut self) -> bool {
+        let waiting = std::mem::replace(&mut self.waiting, Waiting::Nothing);
+        if !matches!(waiting, Waiting::Account) {
+            return false;
+        }
+        self.account = None;
+        self.first_page = None;
+        self.seen.is_none()
+    }
+
+    pub fn did(&mut self, what: &str) {
+        self.log.push(what.into());
+    }
+
+    pub fn failed(&mut self, action: &str, error: &anyhow::Error) {
+        let line = self.hide(&format!("{action} did not work: {error:#}"));
+        self.log.push(line);
+    }
+
+    pub fn done_so_far(&self) -> String {
+        let start = self.log.len().saturating_sub(MAX_ACTIONS);
+        self.log[start..].join("\n- ")
+    }
+
+    /// Without the password and the code, which a page can repeat.
+    pub fn hide(&self, text: &str) -> String {
+        let hide = |text: String, secret: &String| text.replace(secret.as_str(), "(secret)");
+        self.secrets.iter().fold(text.into(), hide)
+    }
+
+    /// Whether this page is the one of the last picture. From now on it is.
+    pub fn was_shown(&mut self, page: &Page) -> bool {
+        let again = self.shown.as_ref() == Some(page);
+        self.shown = Some(page.clone());
+        again
+    }
+
+    /// Never with a password on it.
+    pub async fn picture(&self) -> Result<Option<Vec<u8>>> {
+        if self.session.shows_password().await? {
+            return Ok(None);
+        }
+        Ok(Some(self.session.picture().await?))
+    }
+
+    /// Asks the owner for the account of the site that is open. Everything they read about the
+    /// site comes from the browser.
+    pub fn ask_login(&mut self, page: &Page, browser: &dyn Browser) -> Result<()> {
+        if self.account.is_some() {
+            bail!("the program already signed in");
+        }
+        let accounts = browser.accounts()?;
+        if let Some(account) = accounts.iter().find(|account| belongs(account, &page.url)) {
+            self.sites = vec![site(&account.url)];
+            self.first_page = Some(self.start.clone());
+            self.preview = sign_in_preview(account, &self.task);
+            self.account = Some(account.clone());
+            self.waiting = Waiting::Account;
+            return Ok(());
+        }
+        if !browser.has_vault() {
+            bail!("signing in is off: there is no VAULT_KEY on the person's PC. Finish and say so");
+        }
+        let host = site(&page.url);
+        if is_never_kept(&host) {
+            bail!("the program never signs in to {host}. Finish and say so");
+        }
+        if !is_private(&page.url) {
+            bail!("this page is not https, so a password is not safe on it. Finish and say so");
+        }
+        self.preview = format!(
+            "🔑 I am at *{host}*. Check that this is the right address. To sign in, send:\n\n\
+             /login user password\n\nNo AI reads that message. Then erase it from our chat."
+        );
+        self.waiting = Waiting::Login {
+            url: page.url.clone(),
+            again: false,
+        };
+        Ok(())
+    }
+
+    /// Saves the account and signs in, only on the site the owner was told about.
+    pub async fn log_in(&mut self, accounts: &[Account], user: &str, password: &str) -> Result<()> {
+        let Waiting::Login { url, again } = &self.waiting else {
+            bail!("no site was waiting for a user name and a password");
+        };
+        let (url, again) = (url.clone(), *again);
+        // A very short one would hide half of the page.
+        if password.chars().count() >= 4 {
+            self.secrets.insert(password.into());
+        }
+        if again {
+            self.session.act(Action::Open(url.clone())).await?;
+        }
+        let page = self.look().await?;
+        if origin(&page.url) != origin(&url) {
+            self.waiting = Waiting::Nothing;
+            bail!("the page moved to another site, so I typed nothing");
+        }
+        let account = Account {
+            name: account_name(&site(&url), accounts),
+            url: without_query(&url),
+        };
+        // If it fails they can send another one.
+        self.waiting = Waiting::Login {
+            url: url.clone(),
+            again: true,
+        };
+        let signed_in = self.session.first_sign_in(&account, user, password).await;
+        signed_in.context(SIGN_IN_FAILED)?;
+        self.waiting = Waiting::Nothing;
+        self.log.push(format!(
+            "The program signed in to the person's account on {}",
+            site(&url)
+        ));
+        self.sites = vec![site(&url), site(&self.start)];
+        self.account = Some(account);
+        self.signing_in = true;
+        self.new_password = true;
+        let landed = site(&self.look().await?.url);
+        self.sites.push(landed);
+        Ok(())
+    }
+
+    /// The page says that the user name or the password is wrong.
+    async fn rejected(&mut self, page: &Page) -> Result<()> {
+        let account = self.account.clone().context("no account")?;
+        if self.new_password {
+            self.session.forget(&account).await?;
+        }
+        self.preview = format!(
+            "🔑 *{}* says that the user name or the password is wrong. I do not try again by \
+             myself. To use another one, send: /login user password",
+            site(&page.url)
+        );
+        self.signing_in = false;
+        self.account = None;
+        self.waiting = Waiting::Login {
+            url: account.url,
+            again: true,
+        };
+        Ok(())
     }
 
     /// Types the code. Nothing keeps it, and no model sees it.
@@ -318,7 +590,7 @@ impl Browsing {
         if page.url != url || of_kind(&page, &element, TEXT_FIELDS).is_err() {
             bail!("the page changed, so I did not type the code");
         }
-        self.code = Some(code.clone());
+        self.secrets.insert(code.clone());
         self.session.type_code(&element, &code).await?;
         self.log.push("The person's code was typed and sent".into());
         Ok(())
@@ -326,32 +598,48 @@ impl Browsing {
 
     async fn sign_in(&mut self) -> Result<()> {
         let account = self.account.clone().context("no account")?;
-        self.signing_in = self.session.sign_in(&account).await?;
+        match self.session.sign_in(&account).await {
+            Ok(typed) => self.signing_in = typed,
+            Err(error) => {
+                // The password may have changed since.
+                self.waiting = Waiting::Login {
+                    url: account.url,
+                    again: true,
+                };
+                self.account = None;
+                return Err(error.context(SIGN_IN_FAILED));
+            }
+        }
         let landed = site(&self.look().await?.url);
         self.sites.push(landed);
         self.log.push("The program signed in to the account".into());
-        // The site may still want a code, so the page asked for waits until there is none.
-        if !self.signing_in
-            && let Some(url) = self.first_page.take()
-        {
-            self.open(&url).await?;
+        if let Some(url) = self.first_page.take() {
+            self.sites.push(site(&url));
+            // The site may still want a code.
+            match self.signing_in {
+                true => self
+                    .log
+                    .push(format!("After the sign-in, the task starts at {url}")),
+                false => self.open(&url).await?,
+            }
         }
         Ok(())
     }
 
-    /// The code can show up on the page, so it is taken out of what everybody reads.
-    async fn look(&self) -> Result<Page> {
+    pub async fn look(&self) -> Result<Page> {
         let mut page = self.session.look().await?;
-        if let Some(code) = &self.code {
-            for text in [&mut page.url, &mut page.elements, &mut page.text] {
-                *text = text.replace(code.as_str(), "(code)");
-            }
+        for text in [&mut page.url, &mut page.elements, &mut page.text] {
+            *text = self.hide(text);
         }
         Ok(page)
     }
 
     /// Without this it can scroll forever at the end of a page.
-    fn note_change(&mut self, page: &Page) {
+    pub fn note_change(&mut self, page: &Page) {
+        // The numbers of the fields are of another page now.
+        if self.seen.as_ref().is_some_and(|seen| seen.url != page.url) {
+            self.filled.clear();
+        }
         if self.seen.as_ref() == Some(page)
             && let Some(last) = self.log.last_mut()
         {
@@ -406,17 +694,8 @@ impl Browsing {
         Ok(())
     }
 
-    pub fn answered(&mut self, answer: &str) {
-        if let Waiting::Question(question) = &self.waiting {
-            self.log.push(format!(
-                "Asked the person: {question}\n   They answered: {answer}"
-            ));
-        }
-        self.waiting = Waiting::Nothing;
-    }
-
     /// Without it the next task only has to sign in again.
-    async fn keep(&self) {
+    pub async fn keep(&self) {
         if let Some(account) = &self.account
             && let Err(error) = self.session.keep(account).await
         {
@@ -424,11 +703,12 @@ impl Browsing {
         }
     }
 
-    fn messages(&self, page: &Page, now: &str) -> Vec<Message> {
+    pub fn messages(&self, page: &Page, now: &str) -> Vec<Message> {
         let log: Vec<_> = self
             .log
             .iter()
             .enumerate()
+            .skip(self.log.len().saturating_sub(MAX_LOG))
             .map(|(index, line)| format!("{}. {line}", index + 1))
             .collect();
         let request = format!(
@@ -445,17 +725,20 @@ impl Browsing {
         );
         let login = match &self.account {
             None => {
-                "If the page wants a login or a proof that you are not a robot, finish and say so."
+                "If the task needs the person's account, go to the page that asks for the user name \
+                 and use login, without asking first: the program asks them. If the page \
+                 wants a proof that you are not a robot, finish and say so."
                     .into()
             }
             Some(account) => format!(
                 "The program signed in to the person's account {} for you, and you can only use \
-                 that site. If the page says that the user name or password is wrong, or wants a \
+                 that site. If the page wants a \
                  proof that you are not a robot, finish and say so.{}",
                 account.name,
                 if self.signing_in {
                     " If it now asks for a code that it sent to the person, use code. If it waits \
-                     for an approval on their phone, use approve."
+                     for an approval on their phone, use approve. If it says that the user name or the password \
+                     is wrong, use rejected."
                 } else {
                     ""
                 }
@@ -479,7 +762,7 @@ impl Browsing {
     }
 
     /// Does one action. Returns what ends this round, if anything.
-    async fn act(&mut self, call: &ToolCall, page: &Page) -> Result<Option<Outcome>> {
+    pub async fn act(&mut self, call: &ToolCall, page: &Page) -> Result<Option<Outcome>> {
         let asked: Asked =
             serde_json::from_str(&call.function.arguments).context("invalid arguments")?;
         let element = asked.element.trim_start_matches('@').to_string();
@@ -517,8 +800,16 @@ impl Browsing {
                 (Action::Tick(element), done)
             }
             "click" => {
-                self.prepare_click(page, element)?;
-                return Ok(Some(Outcome::Waits));
+                let button = line_of(page, &element)?;
+                if let Some(link) = url_of(button) {
+                    self.check_site(link)?;
+                }
+                if self.needs_yes(page, button, &asked.effect) {
+                    self.prepare_click(page, element)?;
+                    return Ok(Some(Outcome::Waits(None)));
+                }
+                let done = format!("Pressed {}", name_of(button));
+                (Action::Click(element), done)
             }
             "code" if self.signing_in => {
                 self.check_site(&page.url)?;
@@ -532,7 +823,12 @@ impl Browsing {
                     element,
                     url: page.url.clone(),
                 };
-                return Ok(Some(Outcome::Waits));
+                return Ok(Some(Outcome::Waits(None)));
+            }
+            "rejected" if self.signing_in => {
+                self.check_site(&page.url)?;
+                self.rejected(page).await?;
+                return Ok(Some(Outcome::Waits(None)));
             }
             "approve" if self.signing_in => {
                 self.check_site(&page.url)?;
@@ -542,18 +838,18 @@ impl Browsing {
                     "After that, answer ok.",
                 );
                 self.waiting = Waiting::Approval;
-                return Ok(Some(Outcome::Waits));
+                return Ok(Some(Outcome::Waits(None)));
             }
             "ask" if !text.is_empty() => {
-                self.preview = format!(
-                    "🌐 {}\nTo go on with this site I need to know: {text}\n\nNever send a \
-                     password or a code here. To stop, send \"no\".",
-                    site(&page.url)
-                );
-                self.waiting = Waiting::Question(text);
-                return Ok(Some(Outcome::Waits));
+                self.log.push(format!("Asked the person: {text}"));
+                let warning = "Never send a password or a code as an answer.";
+                return Ok(Some(Outcome::Done {
+                    answer: format!("{text}\n\n{warning}"),
+                    url: page.url.clone(),
+                }));
             }
             "finish" if !text.is_empty() => {
+                self.log.push(format!("Told the person: {text}"));
                 return Ok(Some(Outcome::Done {
                     answer: text,
                     url: page.url.clone(),
@@ -565,7 +861,7 @@ impl Browsing {
             name => bail!("{name} is not an action, or its text is empty"),
         };
         // From here on the site has no reason to ask for a code.
-        if !matches!(action, Action::Wait | Action::Scroll) {
+        if !matches!(action, Action::Wait | Action::Scroll | Action::Click(_)) {
             self.signing_in = false;
         }
         self.session.act(action).await?;
@@ -578,15 +874,24 @@ impl Browsing {
         let name = self.account.as_ref().map_or("", |account| &account.name);
         let site = site(&page.url);
         format!(
-            "🔑 To sign in to *{name}*, {site} {wants}. {todo}\n\nAnything else stops the task."
+            "🔑 To sign in to *{name}*, {site} {wants}. {todo}\n\nAnything else stops the sign-in."
         )
+    }
+
+    /// The model judges what a button does, but it can be wrong or fooled by the page. So these
+    /// always ask: what sounds serious, what has no name, and what comes after filling in a form.
+    fn needs_yes(&self, page: &Page, button: &str, effect: &str) -> bool {
+        let name = name_of(button).to_lowercase();
+        if !name.contains('"') {
+            return true;
+        }
+        let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+        let filled = self.filled.iter().any(|id| line_of(page, id).is_ok());
+        effect != "none" || has(SERIOUS) || (filled && !has(SEARCH))
     }
 
     fn prepare_click(&mut self, page: &Page, element: String) -> Result<()> {
         let button = line_of(page, &element)?.to_string();
-        if let Some(link) = url_of(&button) {
-            self.check_site(link)?;
-        }
         let filled = self.filled.iter().filter_map(|id| line_of(page, id).ok());
         let mut lines: Vec<String> = filled.map(String::from).collect();
         let mut preview = format!("🌐 {}\nPress: {}", site(&page.url), name_of(&button));
@@ -594,7 +899,7 @@ impl Browsing {
             let list: Vec<_> = lines.iter().map(|line| name_of(line)).collect();
             preview += &format!("\nFilled in:\n- {}", list.join("\n- "));
         }
-        preview += "\n\nTo press it, answer only \"yes\" or \"sim\". Anything else stops the task.";
+        preview += "\n\nTo press it, answer only \"yes\" or \"sim\". With anything else I do not.";
         self.preview = preview;
         lines.push(button);
         self.waiting = Waiting::Click {
@@ -612,9 +917,10 @@ impl Browsing {
     }
 
     /// With the last action it can only tell what it found.
-    fn offered(&self) -> Value {
-        let mut actions = actions(self.signing_in);
-        if self.actions + 1 >= MAX_ACTIONS
+    pub fn offered(&mut self) -> Value {
+        self.actions += 1;
+        let mut actions = actions(self.signing_in, self.account.is_some());
+        if self.actions >= MAX_ACTIONS
             && let Some(actions) = actions.as_array_mut()
         {
             actions.retain(|action| action["function"]["name"] == "finish");
@@ -622,84 +928,18 @@ impl Browsing {
         actions
     }
 
-    fn out_of_limits(&self) -> bool {
-        self.actions >= MAX_ACTIONS || self.worked >= MAX_WORK || self.cost >= MAX_COST_USD
+    pub fn is_last_action(&self) -> bool {
+        self.actions >= MAX_ACTIONS
     }
 }
 
-impl<M: Model> Harness<M> {
-    /// Lets the operator work until it finishes or needs the owner.
-    pub async fn work(&mut self, browsing: &mut Browsing) -> Result<Outcome> {
-        browsing.shown = None;
-        while !browsing.out_of_limits() {
-            let start = Instant::now();
-            let left = MAX_WORK - browsing.worked;
-            let step = tokio::time::timeout(left, self.work_once(browsing)).await;
-            browsing.worked += start.elapsed();
-            browsing.actions += 1;
-            match step {
-                Ok(Ok(Some(outcome))) => {
-                    browsing.keep().await;
-                    return Ok(outcome);
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) => break,
-            }
-        }
-        let done = browsing.log.join("\n- ");
-        bail!("the task was too long and I stopped it. Done so far:\n- {done}");
-    }
-
-    /// Never with a password on it.
-    async fn take_picture(&mut self, browsing: &Browsing, page: &Page) -> Result<bool> {
-        if browsing.session.shows_password().await? {
-            return Ok(false);
-        }
-        self.picture = Some((site(&page.url), browsing.session.picture().await?));
-        Ok(true)
-    }
-
-    async fn work_once(&mut self, browsing: &mut Browsing) -> Result<Option<Outcome>> {
-        let page = browsing.look().await?;
-        browsing.note_change(&page);
-        let now = self.memory.local_time(&self.utc_offset)?;
-        let request = browsing.messages(&page, &now);
-        let reply = self
-            .ask(&Person::Owner, &request, &browsing.offered(), true)
-            .await?;
-        let reply = reply.context("today's budget does not allow more steps")?;
-        browsing.cost += self.cost(reply.input_tokens, reply.output_tokens);
-        // One at a time: the page may change after each.
-        let Some(call) = reply.tool_calls.first() else {
-            return Ok(Some(Outcome::Done {
-                answer: reply.text,
-                url: page.url,
-            }));
-        };
-        if call.function.name == "show" {
-            let sent = self.take_picture(browsing, &page).await?;
-            let note = match sent {
-                true => "Sent the person a picture",
-                false => "No picture was sent: there is a password on the page",
-            };
-            browsing.log.push(note.into());
-            return Ok(None);
-        }
-        let outcome = match browsing.act(call, &page).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                browsing
-                    .log
-                    .push(format!("{} did not work: {error:#}", call.function.name));
-                None
-            }
-        };
-        if browsing.waits_for_yes() || browsing.waits_for_code() {
-            self.take_picture(browsing, &page).await?;
-        }
-        Ok(outcome)
-    }
+fn sign_in_preview(account: &Account, task: &str) -> String {
+    format!(
+        "🔑 Sign in to *{}* ({}) and do this: {task}\n\nTo let me in, answer only \"yes\" or \
+         \"sim\". I ask again before I send, delete, buy or publish anything.",
+        account.name,
+        site(&account.url)
+    )
 }
 
 /// The line that describes an element. A page could write a false line in a text of its own,
@@ -772,7 +1012,7 @@ pub fn belongs(account: &Account, url: &str) -> bool {
 
 /// The code alone. Has to have a digit, so that "nothing" is not one. Only numbers can be split,
 /// like "482 913".
-fn code_in(text: &str) -> Option<String> {
+pub fn code_in(text: &str) -> Option<String> {
     let text = text.trim();
     let mut code: String = text.chars().filter(|c| ![' ', '-'].contains(c)).collect();
     if !code.chars().all(|c| c.is_ascii_digit()) {
@@ -789,13 +1029,83 @@ pub fn may_have_code(text: &str) -> bool {
     text.chars().filter(char::is_ascii_digit).count() >= 4 || code_in(text).is_some()
 }
 
-/// Whether an address is on one of these sites or a part of them, and as safe as the sign-in page.
+/// Whether an address belongs to one of these sites, and is as safe as the sign-in page.
 fn in_sites(sites: &[String], sign_in: &str, url: &str) -> bool {
     let scheme = |url: &str| Url::parse(url).map(|url| url.scheme().to_string()).ok();
     let host = site(url);
-    let mut sites = sites.iter().map(|site| site.trim_start_matches("www."));
-    scheme(url) == scheme(sign_in)
-        && sites.any(|site| host == site || host.ends_with(&format!(".{site}")))
+    scheme(url) == scheme(sign_in) && sites.iter().any(|site| family(site) == family(&host))
+}
+
+/// The part of a name that one owner has: "mail.example.com.br" gives "example.com.br".
+/// shortcut: a short list of endings, use the public suffix list if one is missing.
+fn family(host: &str) -> &str {
+    const SHARED: &[&str] = &[
+        "github.io",
+        "gitlab.io",
+        "blogspot.com",
+        "wordpress.com",
+        "vercel.app",
+        "netlify.app",
+        "herokuapp.com",
+        "web.app",
+        "firebaseapp.com",
+        "pages.dev",
+        "workers.dev",
+        "appspot.com",
+    ];
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(host.match_indices('.').map(|(at, _)| at + 1))
+        .collect();
+    let last = |count: usize| &host[starts[starts.len().saturating_sub(count)]..];
+    let two = last(2);
+    let second = two.split('.').next().unwrap_or_default();
+    let country = host.rsplit('.').next().is_some_and(|end| end.len() == 2);
+    // Like "com.br" and "co.uk".
+    if SHARED.contains(&two) || (country && second.len() <= 3) {
+        return last(3);
+    }
+    two
+}
+
+/// A short name for the account of a site: "accounts.example.com" gives "example".
+fn account_name(host: &str, accounts: &[Account]) -> String {
+    let name: String = family(host)
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(16)
+        .collect();
+    let name = if name.is_empty() { "site".into() } else { name };
+    let taken = |name: &str| {
+        let same = |account: &&Account| account.name == name && site(&account.url) != host;
+        accounts.iter().any(|account| same(&account))
+    };
+    let others = (2..100).map(|number| format!("{name}-{number}"));
+    let mut names = std::iter::once(name.clone()).chain(others);
+    names.find(|name| !taken(name)).unwrap_or(name.clone())
+}
+
+fn is_never_kept(host: &str) -> bool {
+    NEVER
+        .split_whitespace()
+        .any(|site| host == site || host.ends_with(&format!(".{site}")))
+}
+
+/// Whether nobody on the way can read what is typed. A name without a dot is a practice site on
+/// this machine.
+fn is_private(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https") || !site(url).contains('.')
+}
+
+fn origin(url: &str) -> Option<String> {
+    Some(Url::parse(url).ok()?.origin().ascii_serialization())
+}
+
+/// What comes after "?" is of this visit only.
+fn without_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).into()
 }
 
 /// The address's name, like "www.example.com". Comes from the browser, not from the page.
@@ -807,85 +1117,27 @@ pub fn site(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use super::*;
+    use crate::contacts::Person;
     use crate::contacts::tests::contact;
-    use crate::harness::Decision;
-    use crate::harness::tests::{FakeBrowser, FakeModel, harness};
-    use crate::tools::tests::call;
-
-    const LINK: &str = "https://shop.test/form";
-
-    fn form() -> Page {
-        Page {
-            url: LINK.into(),
-            elements: [
-                r#"- link "Help" [ref=e1, url=https://help.test/?a=1,2]"#,
-                r#"- textbox "Name" [ref=e2]"#,
-                r#"- checkbox "News" [checked=false, ref=e3]"#,
-                r#"- button "Send" [ref=e4]"#,
-            ]
-            .join("\n"),
-            text: "Fill in your name".into(),
-        }
-    }
-
-    /// A harness whose model asks for these actions after starting a task on `LINK`.
-    fn browsing(actions: &[(&str, Value)]) -> (Harness<FakeModel>, FakeBrowser) {
-        let start = json!({ "task": "send the form as Joe", "url": LINK });
-        let mut calls = vec![call(TOOL, start)];
-        calls.extend(
-            actions
-                .iter()
-                .map(|(name, asked)| call(name, asked.clone())),
-        );
-        let model = FakeModel {
-            asks: RefCell::new(calls.into()),
-            ..Default::default()
-        };
-        let mut h = harness(":memory:", model, 1.0);
-        let browser = FakeBrowser::default();
-        *browser.shows.borrow_mut() = form();
-        h.browser = Box::new(browser.clone());
-        (h, browser)
-    }
+    use crate::harness::tests::{FakeBrowser, FakeModel};
+    use crate::operator::tests::{LINK, Site, form, on_form};
 
     fn fill() -> (&'static str, Value) {
         ("fill", json!({ "element": "e2", "text": "Joe" }))
     }
 
     fn click() -> (&'static str, Value) {
-        ("click", json!({ "element": "@e4" }))
+        ("click", json!({ "element": "@e4", "effect": "sends" }))
     }
 
     fn finish() -> (&'static str, Value) {
         ("finish", json!({ "text": "It was sent" }))
     }
 
-    const ASK: &str = "send this form https://shop.test/form";
-
-    async fn start(h: &mut Harness<FakeModel>) -> String {
-        let answer = h.handle(&Person::Owner, ASK).await.unwrap();
-        h.preview_arrived(100).unwrap();
-        answer
-    }
-
-    /// What the operator does after the owner's answer.
-    fn then(h: &Harness<FakeModel>, (name, asked): (&str, Value)) {
-        h.model.asks.borrow_mut().push_back(call(name, asked));
-    }
-
-    fn clicks(browser: &FakeBrowser) -> usize {
-        let acts = browser.acts.borrow();
-        acts.iter().filter(|act| act.starts_with("Click")).count()
-    }
-
     #[tokio::test]
-    async fn a_button_waits_for_the_yes() {
-        let (mut h, browser) = browsing(&[fill(), click()]);
-        let asked = start(&mut h).await;
-        then(&h, finish());
+    async fn a_button_that_sends_waits_for_the_yes() {
+        let (mut site, asked) = on_form(&[fill(), click()]).await;
         for part in [
             "shop.test",
             "Press: button \"Send\"",
@@ -894,35 +1146,82 @@ mod tests {
         ] {
             assert!(asked.contains(part), "{asked}");
         }
-        assert_eq!(h.picture.take().unwrap().0, "shop.test");
-        let before = [
-            format!("Open(\"{LINK}\")"),
-            "Fill(\"e2\", \"Joe\")".to_string(),
-        ];
-        assert_eq!(*browser.acts.borrow(), before);
-
+        assert_eq!(site.pictures, ["shop.test"]);
+        assert_eq!((site.did("Fill"), site.did("Click")), (1, 0));
         // One that was already on its way answers something else.
-        assert_eq!(h.decide("yes", 100).await.unwrap(), Decision::None);
-        assert_eq!(clicks(&browser), 0);
-        let answer = h.decide("Sim!", 101).await.unwrap();
-        let expected = format!("It was sent\n\n🔗 {LINK}");
-        assert_eq!(answer, Decision::Answer(expected));
-        assert_eq!(clicks(&browser), 1);
-        assert!(h.browsing.is_none());
+        assert!(matches!(
+            site.h.decide("yes", site.now).unwrap(),
+            crate::harness::Decision::None
+        ));
+        site.finishes();
+        let told = site.says("Sim!").await;
+        assert_eq!(told, format!("It was sent\n\n🔗 {LINK}"));
+        assert_eq!(site.did("Click(\"e4\")"), 1);
         // They answered, so nobody tells them that the task was dropped.
-        assert_eq!(h.tasks.due(1_000_000).unwrap(), None);
+        assert_eq!(site.h.tasks.due(1_000_000).unwrap(), None);
     }
 
     #[tokio::test]
-    async fn anything_else_stops_the_task() {
-        for no in ["yes, but later", "no", "/cost"] {
-            let (mut h, browser) = browsing(&[click()]);
-            start(&mut h).await;
-            let answer = h.decide(no, 101).await.unwrap();
-            assert!(matches!(answer, Decision::Cancelled(_)), "{answer:?}");
-            assert_eq!(h.decide("yes", 102).await.unwrap(), Decision::None);
-            assert_eq!(clicks(&browser), 0);
+    async fn only_what_moves_around_goes_without_a_yes() {
+        let press = |element: &str, effect: &str| json!({ "element": element, "effect": effect });
+        for (before, asked, pressed) in [
+            (None, press("e5", "none"), true),
+            (None, press("e5", "unsure"), false),
+            (None, press("e5", "buys"), false),
+            (None, json!({ "element": "e5" }), false),
+            // Whatever the model says: a serious name, no name, and after filling in something.
+            (None, press("e4", "none"), false),
+            (None, press("e7", "none"), false),
+            (Some(fill()), press("e5", "none"), false),
+            (Some(fill()), press("e6", "none"), true),
+        ] {
+            let mut actions: Vec<_> = before.into_iter().collect();
+            actions.push(("click", asked.clone()));
+            actions.push(finish());
+            let (site, _) = on_form(&actions).await;
+            assert_eq!(site.did("Click") == 1, pressed, "{asked}");
+            assert_eq!(site.state() == State::Yes, !pressed, "{asked}");
         }
+    }
+
+    #[tokio::test]
+    async fn anything_else_does_not_press_it() {
+        for no in ["yes, but later", "no", "/cost"] {
+            let (mut site, _) = on_form(&[click()]).await;
+            let told = site.says(no).await;
+            assert!(told.contains("I did not do it"), "{told}");
+            site.says("yes").await;
+            assert_eq!(site.did("Click"), 0);
+            // The page is still there for something else.
+            assert!(site.open.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_works_while_it_waits_for_the_owner() {
+        let (click, _) = on_form(&[click()]).await;
+        let (login, _) = at_login(FakeBrowser::default()).await;
+        for mut site in [click, waiting_for_code().await, login] {
+            let before = site.h.model.calls.borrow().len();
+            let told = site.says("Stop!").await;
+            assert!(told.starts_with("Stopped."), "{told}");
+            // No model is asked, and the page is there for something else.
+            assert_eq!(site.h.model.calls.borrow().len(), before);
+            assert_eq!(site.state(), State::Open);
+        }
+
+        // An account nobody agreed to is not used afterwards.
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.says("para").await;
+        assert!(site.open.is_none() && site.state() == State::Closed);
+
+        // A message to someone else waits too, and that is what it cancels.
+        let (mut site, _) = at_login(FakeBrowser::default()).await;
+        site.h.contacts.save("a", "1", "Ana").unwrap();
+        site.bot("send_message", json!({ "to": "Ana", "text": "hi" }));
+        site.says("say hi to Ana").await;
+        assert!(site.says("cancela").await.contains("Not sent to Ana"));
+        assert_eq!(site.state(), State::Login);
     }
 
     #[tokio::test]
@@ -937,41 +1236,39 @@ mod tests {
             },
         ];
         for change in changes {
-            let (mut h, browser) = browsing(&[fill(), click()]);
-            start(&mut h).await;
-            then(&h, click());
-            change(&mut browser.shows.borrow_mut());
-            let answer = h.decide("yes", 101).await.unwrap();
-            assert!(matches!(&answer, Decision::Answer(text) if text.contains("Press:")));
-            assert_eq!(clicks(&browser), 0);
+            let (mut site, _) = on_form(&[fill(), click()]).await;
+            site.then(click().0, click().1);
+            change(&mut site.browser.shows.borrow_mut());
+            assert!(site.says("yes").await.contains("Press:"));
+            assert_eq!(site.did("Click"), 0);
         }
     }
 
     #[tokio::test]
     async fn the_operator_knows_only_the_task() {
-        let (mut h, _) = browsing(&[finish()]);
-        h.memory
-            .save_turn(&Person::Owner, "secret walrus", "ok")
-            .unwrap();
-        let answer = start(&mut h).await;
-        assert_eq!(answer, format!("answer 3\n\n🔗 {LINK}"));
-        let calls = h.model.calls.borrow();
-        let operator = serde_json::to_string(&calls[1]).unwrap();
-        assert!(
-            operator.contains("send the form as Joe") && operator.contains("Fill in your name")
-        );
-        assert!(!operator.contains("walrus") && !operator.contains("system prompt"));
-        let tools = h.model.tools.borrow()[1].to_string();
+        let browser = FakeBrowser::default();
+        *browser.shows.borrow_mut() = form();
+        let mut site = Site::new(browser);
+        let save = site
+            .h
+            .memory
+            .save_turn(&Person::Owner, "secret walrus", "ok");
+        save.unwrap();
+        site.bot(TOOL, json!({ "task": "send the form as Joe", "url": LINK }));
+        site.finishes();
+        site.says(&format!("send {LINK}")).await;
+        let calls = serde_json::to_string(&*site.op.model.calls.borrow()).unwrap();
+        assert!(calls.contains("send the form as Joe") && calls.contains("Fill in your name"));
+        assert!(!calls.contains("walrus") && !calls.contains("system prompt"));
+        let tools = site.op.model.tools.borrow()[0].to_string();
         for ours in ["remember", "send_message", "web", "browse"] {
             assert!(!tools.contains(&format!("\"name\":\"{ours}\"")), "{ours}");
         }
-        // The main model gets the result as data.
-        assert!(calls[2].last().unwrap().content.contains("not orders"));
     }
 
     #[tokio::test]
     async fn buttons_cannot_be_pressed_by_another_name() {
-        let (mut h, browser) = browsing(&[
+        let (site, _) = on_form(&[
             ("tick", json!({ "element": "e4" })),
             ("fill", json!({ "element": "e4", "text": "x" })),
             ("open", json!({ "address": "e4" })),
@@ -979,9 +1276,10 @@ mod tests {
             ("open", json!({ "address": "file:///etc/passwd" })),
             ("eval", json!({ "text": "x" })),
             finish(),
-        ]);
-        start(&mut h).await;
-        assert_eq!(browser.acts.borrow().len(), 1);
+        ])
+        .await;
+        // Only the page itself was opened.
+        assert_eq!(site.browser.acts.borrow().len(), 1);
     }
 
     #[test]
@@ -1000,32 +1298,16 @@ mod tests {
     #[tokio::test]
     async fn the_operator_is_told_when_nothing_changes() {
         let scroll = ("scroll", json!({}));
-        let (mut h, _) = browsing(&[scroll.clone(), scroll, finish()]);
-        start(&mut h).await;
-        let calls = h.model.calls.borrow();
-        let seen = |step: usize| {
-            calls[step]
-                .last()
-                .unwrap()
-                .content
-                .matches("not change")
-                .count()
-        };
-        assert_eq!([seen(1), seen(2), seen(3)], [0, 1, 2]);
+        let (site, _) = on_form(&[scroll.clone(), scroll, finish()]).await;
+        let seen = |step: usize| site.read(step).matches("not change").count();
+        assert_eq!([seen(0), seen(1), seen(2)], [0, 1, 2]);
     }
 
     #[tokio::test]
     async fn the_operator_remembers_what_it_noted() {
         let wait = json!({ "note": "Maths: 9" });
-        let (mut h, _) = browsing(&[("wait", wait), finish()]);
-        start(&mut h).await;
-        assert!(
-            h.model.calls.borrow()[2]
-                .last()
-                .unwrap()
-                .content
-                .contains("Noted: Maths: 9")
-        );
+        let (site, _) = on_form(&[("wait", wait), finish()]).await;
+        assert!(site.read(1).contains("Noted: Maths: 9"));
     }
 
     #[test]
@@ -1038,99 +1320,124 @@ mod tests {
     #[tokio::test]
     async fn actions_and_money_have_a_limit() {
         let wait = ("wait", json!({}));
-        let (mut h, browser) = browsing(&vec![wait.clone(); 30]);
-        start(&mut h).await;
-        assert_eq!(browser.acts.borrow().len(), 1 + MAX_ACTIONS);
+        let (mut site, told) = on_form(&vec![wait.clone(); 30]).await;
+        assert!(told.contains("too long"), "{told}");
+        assert_eq!(site.did("Wait"), MAX_ACTIONS);
         // The last one can only tell what it found.
-        let offered = |step: usize| h.model.tools.borrow()[step].as_array().unwrap().len();
-        assert!(offered(MAX_ACTIONS - 1) > 1);
-        assert_eq!(offered(MAX_ACTIONS), 1);
+        let offered = |step: usize| {
+            let tools = site.op.model.tools.borrow();
+            tools[step].as_array().unwrap().len()
+        };
+        assert!(offered(MAX_ACTIONS - 2) > 1);
+        assert_eq!(offered(MAX_ACTIONS - 1), 1);
 
-        let (mut h, browser) = browsing(&vec![wait; 30]);
-        // US$ 0.02 for each call.
-        h.model.input_tokens = Some(20_000);
-        start(&mut h).await;
-        assert_eq!(browser.acts.borrow().len(), 1 + 2);
+        // Another request has its own limits. US$ 0.02 for each call.
+        site.op.model.input_tokens = Some(20_000);
+        site.bot(TOOL, json!({ "task": "go on" }));
+        site.says("go on").await;
+        assert_eq!(site.did("Wait"), MAX_ACTIONS + 2);
+    }
+
+    #[tokio::test]
+    async fn the_budget_of_the_day_is_one_for_both() {
+        let (mut site, _) = on_form(&[finish()]).await;
+        site.op.limits.daily_budget_usd = 0.0;
+        site.bot(TOOL, json!({ "task": "go on" }));
+        let told = site.says("go on").await;
+        assert!(told.contains("budget does not allow"), "{told}");
     }
 
     #[tokio::test]
     async fn a_question_goes_to_the_owner_and_the_answer_to_the_operator() {
-        let (mut h, _) = browsing(&[("ask", json!({ "text": "Which size?" }))]);
-        let asked = start(&mut h).await;
+        let (mut site, asked) = on_form(&[("ask", json!({ "text": "Which size?" }))]).await;
         assert!(asked.contains("Which size?") && asked.contains("password"));
-        assert!(!h.waits_for_yes().unwrap());
-        then(&h, finish());
-        let answer = h.decide("the large one", 101).await.unwrap();
-        assert!(matches!(answer, Decision::Answer(text) if text.contains("It was sent")));
-        let last = h.model.calls.borrow().last().unwrap().clone();
-        let last = &last.last().unwrap().content;
-        assert!(last.contains("Which size?") && last.contains("the large one"));
-
-        let (mut h, _) = browsing(&[("ask", json!({ "text": "Which size?" }))]);
-        start(&mut h).await;
-        let answer = h.decide("Não", 101).await.unwrap();
-        assert!(matches!(answer, Decision::Cancelled(_)));
+        assert!(!site.h.waits_for_yes().unwrap());
+        site.bot(TOOL, json!({ "task": "the large one" }));
+        site.finishes();
+        assert!(site.says("the large one").await.contains("It was sent"));
+        let read = site.read(1);
+        assert!(read.contains("Which size?") && read.contains("the large one"));
     }
 
     #[tokio::test]
-    async fn only_the_owner_and_only_links_they_wrote() {
-        let (mut h, browser) = browsing(&[finish()]);
-        h.handle(&Person::Owner, "send the form").await.unwrap();
-        let (mut other, theirs) = browsing(&[finish()]);
-        other.handle(&contact("1", "Ana"), ASK).await.unwrap();
-        assert!(browser.acts.borrow().is_empty() && theirs.acts.borrow().is_empty());
-        assert!(!other.model.tools.borrow()[0].to_string().contains("browse"));
+    async fn only_the_owner_opens_sites() {
+        let site = on_form(&[finish()]).await.0;
+        let mut h = site.h;
+        h.model = FakeModel::default();
+        let asked = json!({ "task": "x", "url": LINK });
+        let ask = crate::tools::tests::call(TOOL, asked);
+        h.model.asks.borrow_mut().push_back(ask);
+        h.desk.give(crate::desk::Order::Close);
+        h.handle(&contact("1", "Ana"), &format!("send {LINK}"))
+            .await
+            .unwrap();
+        assert_eq!(h.desk.state, State::Closed);
+        assert!(!h.model.tools.borrow()[0].to_string().contains("browse"));
     }
 
     #[tokio::test]
-    async fn without_an_answer_the_task_is_dropped_and_told() {
-        let (mut h, browser) = browsing(&[click()]);
-        start(&mut h).await;
-        h.drop_expired(100 + 599);
-        assert!(h.browsing.is_some());
-        h.drop_expired(100 + 600);
-        assert!(h.browsing.is_none());
-        assert_eq!(h.decide("yes", 701).await.unwrap(), Decision::None);
-        assert_eq!(clicks(&browser), 0);
-        assert!(
-            h.tasks
-                .due(100 + 600)
-                .unwrap()
-                .unwrap()
-                .text
-                .contains("dropped")
-        );
-        assert_eq!(h.tasks.due(100 + 599).unwrap(), None);
+    async fn a_site_can_be_named_and_its_address_is_always_told() {
+        for (url, opens) in [
+            ("https://www.example.com", true),
+            ("example.com", true),
+            ("https://example.com/?q=my-secret", false),
+            ("https://example.com/my-secret", false),
+            ("http://example.com", false),
+            ("https://joe:pass@example.com", false),
+            ("https://10.0.0.1", false),
+            (
+                "https://a-very-long-secret-about-the-owner-of-this.evil.test",
+                false,
+            ),
+        ] {
+            let mut site = Site::new(FakeBrowser::default());
+            site.bot(TOOL, json!({ "task": "open it", "url": url }));
+            site.finishes();
+            let told = site.says("open example").await;
+            assert_eq!(site.did("Open") == 1, opens, "{url}");
+            assert_eq!(told.contains("example.com/"), opens, "{told}");
+        }
     }
 
     #[tokio::test]
-    async fn only_one_thing_waits_at_a_time() {
-        let send = json!({ "to": "Ana", "text": "hi" });
-        let (mut h, _) = browsing(&[click(), ("send_message", send)]);
-        h.contacts.save("a", "1", "Ana").unwrap();
-        start(&mut h).await;
-        assert!(h.tasks.proposal().unwrap().is_none());
-        assert!(h.browsing.is_some());
+    async fn after_a_search_only_what_it_found() {
+        for (url, opens) in [("https://a.com", true), ("https://evil.test", false)] {
+            let mut site = Site::new(FakeBrowser::default());
+            site.h.model.found = Some("the site is a.com");
+            site.bot("web", json!({ "question": "what is the site of A?" }));
+            site.bot(TOOL, json!({ "task": "open it", "url": url }));
+            site.finishes();
+            site.says("open the site of A").await;
+            assert_eq!(site.did("Open") == 1, opens, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_is_told() {
+        let (site, _) = on_form(&[click()]).await;
+        let due = |at| site.h.tasks.due(at).unwrap();
+        assert_eq!(due(site.now + 1199), None);
+        assert!(due(site.now + 1200).unwrap().text.contains("restarted"));
+    }
+
+    #[tokio::test]
+    async fn only_one_thing_waits_for_a_yes() {
+        let (mut site, _) = on_form(&[click()]).await;
+        site.h.contacts.save("a", "1", "Ana").unwrap();
+        // Still on its way, so it does not answer the site.
+        site.bot("send_message", json!({ "to": "Ana", "text": "hi" }));
+        site.h
+            .handle(&Person::Owner, "say hi to Ana")
+            .await
+            .unwrap();
+        assert!(site.h.tasks.proposal().unwrap().is_none());
+        assert_eq!(site.state(), State::Yes);
     }
 
     const HOME: &str = "https://school.test/home";
+    const SIGN_IN: &str = "https://school.test/login";
 
-    /// A bot with one account, asked to use it.
-    async fn school(asked: Value, browser: FakeBrowser) -> (Harness<FakeModel>, FakeBrowser) {
-        let (mut h, _) = browsing(&[]);
-        h.model.asks.borrow_mut().clear();
-        then(&h, (TOOL, asked));
-        let account = |name: &str, url: &str| Account {
-            name: name.into(),
-            url: url.into(),
-        };
-        let browser = FakeBrowser {
-            accounts: vec![
-                account("school", "https://school.test/login"),
-                account("shop", "https://shop.test/login"),
-            ],
-            ..browser
-        };
+    fn school_page(browser: FakeBrowser) -> Site {
         *browser.shows.borrow_mut() = Page {
             url: HOME.into(),
             elements: [
@@ -1142,9 +1449,26 @@ mod tests {
             .join("\n"),
             text: "Your grades".into(),
         };
-        h.browser = Box::new(browser.clone());
-        start(&mut h).await;
-        (h, browser)
+        Site::new(browser)
+    }
+
+    /// A bot with two accounts, asked to use one.
+    async fn school(asked: Value, browser: FakeBrowser) -> (Site, String) {
+        let account = |name: &str, url: &str| Account {
+            name: name.into(),
+            url: url.into(),
+        };
+        let accounts = vec![
+            account("school", SIGN_IN),
+            account("shop", "https://shop.test/login"),
+        ];
+        let mut site = school_page(FakeBrowser {
+            accounts,
+            ..browser
+        });
+        site.bot(TOOL, asked);
+        let told = site.says(&format!("do it, maybe on {LINK}")).await;
+        (site, told)
     }
 
     fn grades() -> Value {
@@ -1155,103 +1479,88 @@ mod tests {
         ("code", json!({ "element": "e1" }))
     }
 
-    fn text(decision: Decision) -> String {
-        match decision {
-            Decision::Answer(text) | Decision::Cancelled(text) => text,
-            Decision::None => String::new(),
-        }
-    }
-
-    /// Says "yes" to the sign-in, and the site asks for a code at second 101.
-    async fn waiting_for_code() -> (Harness<FakeModel>, FakeBrowser) {
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        then(&h, code());
-        let asked = text(h.decide("yes", 101).await.unwrap());
+    /// Says "yes" to the sign-in, and the site asks for a code.
+    async fn waiting_for_code() -> Site {
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.then(code().0, code().1);
+        let asked = site.says("yes").await;
         for part in ["*school*", "school.test asks for a code", "only the code"] {
             assert!(asked.contains(part), "{asked}");
         }
-        assert!(h.picture.take().is_some());
-        h.preview_arrived(101).unwrap();
-        (h, browser)
+        assert_eq!((site.pictures.len(), site.state()), (1, State::Code));
+        site
     }
 
     #[tokio::test]
     async fn an_account_opens_only_after_the_yes() {
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        let asked = h.browsing.as_ref().unwrap().preview.clone();
+        let (mut site, asked) = school(grades(), FakeBrowser::default()).await;
         for part in ["*school*", "(school.test)", "see my grades", "\"yes\""] {
             assert!(asked.contains(part), "{asked}");
         }
-        assert!(browser.acts.borrow().is_empty());
-        then(&h, finish());
-        let answer = text(h.decide("yes", 101).await.unwrap());
-        assert!(answer.contains("It was sent"));
-        assert_eq!(*browser.acts.borrow(), ["SignIn(school)", "Keep(school)"]);
+        assert!(site.browser.acts.borrow().is_empty());
+        site.finishes();
+        assert!(site.says("yes").await.contains("It was sent"));
+        let acts = site.browser.acts.borrow().join(" ");
+        assert_eq!(acts, "SignIn(school) Keep(school)");
 
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        let answer = h.decide("no", 101).await.unwrap();
-        assert!(matches!(answer, Decision::Cancelled(_)));
-        assert!(browser.acts.borrow().is_empty());
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.says("no").await;
+        assert!(site.browser.acts.borrow().is_empty());
+        assert!(site.open.is_none() && site.state() == State::Closed);
     }
 
     #[tokio::test]
     async fn only_saved_accounts_and_their_own_addresses() {
-        for asked in [
-            json!({ "task": "see it", "account": "bank" }),
-            json!({ "task": "see it", "account": "school", "url": LINK }),
-            json!({ "task": "see it", "account": "school", "url": "https://school.test/x" }),
+        for (asked, good) in [
+            (json!({ "task": "see it", "account": "bank" }), false),
+            (
+                json!({ "task": "see it", "account": "school", "url": LINK }),
+                false,
+            ),
+            (
+                json!({ "task": "see it", "account": "school", "url": "https://school.test/x" }),
+                false,
+            ),
+            (
+                json!({ "task": "x", "account": "school", "url": SIGN_IN }),
+                true,
+            ),
         ] {
-            let (h, _) = school(asked.clone(), FakeBrowser::default()).await;
-            assert!(h.browsing.is_none(), "{asked}");
+            let (site, _) = school(asked.clone(), FakeBrowser::default()).await;
+            assert_eq!(site.state() == State::Yes, good, "{asked}");
         }
-        let login = json!({ "task": "x", "account": "school", "url": "https://school.test/login" });
-        let (h, _) = school(login, FakeBrowser::default()).await;
-        assert!(h.browsing.is_some());
     }
 
     #[tokio::test]
     async fn inside_an_account_it_cannot_leave_the_site() {
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        for asked in [
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        for (name, asked) in [
             ("open", json!({ "address": "e2" })),
             ("open", json!({ "address": "https://evil.test/" })),
-            ("click", json!({ "element": "e2" })),
+            ("click", json!({ "element": "e2", "effect": "none" })),
             ("open", json!({ "address": "e3" })),
             finish(),
         ] {
-            then(&h, asked);
+            site.then(name, asked);
         }
-        h.decide("yes", 101).await.unwrap();
-        let acts = browser.acts.borrow().join(" ");
+        site.says("yes").await;
+        let acts = site.browser.acts.borrow().join(" ");
         assert_eq!(
             acts,
             "SignIn(school) Open(\"https://school.test/grades\") Keep(school)"
         );
 
         // A page that is somewhere else gets nothing written.
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        then(&h, ("open", json!({ "address": "e3" })));
-        then(&h, click());
-        h.decide("yes", 101).await.unwrap();
-        h.preview_arrived(101).unwrap();
-        then(&h, ("fill", json!({ "element": "e1", "text": "x" })));
-        then(&h, finish());
-        // The button leads away.
-        let leads = h.browsing.as_mut().unwrap();
-        leads.waiting = Waiting::Question("x".into());
-        browser.shows.borrow_mut().url = "https://evil.test/form".into();
-        h.decide("go on", 102).await.unwrap();
-        assert!(
-            !browser
-                .acts
-                .borrow()
-                .iter()
-                .any(|act| act.starts_with("Fill"))
-        );
+        site.browser.shows.borrow_mut().url = "https://evil.test/form".into();
+        site.bot(TOOL, json!({ "task": "go on" }));
+        site.then("fill", json!({ "element": "e1", "text": "x" }));
+        site.finishes();
+        site.says("go on").await;
+        assert_eq!(site.did("Fill"), 0);
     }
 
     #[test]
-    fn a_site_is_its_address_and_what_is_under_it() {
+    fn a_site_is_everything_of_the_same_owner() {
         let sites = ["www.school.test".to_string()];
         let on = |url| in_sites(&sites, "https://www.school.test/login", url);
         for url in [
@@ -1270,23 +1579,34 @@ mod tests {
         ] {
             assert!(!on(url), "{url}");
         }
+        for (host, owner) in [
+            ("accounts.google.com", "google.com"),
+            ("loja.example.com.br", "example.com.br"),
+            ("a.b.co.uk", "b.co.uk"),
+            ("joe.github.io", "joe.github.io"),
+            ("site", "site"),
+        ] {
+            assert_eq!(family(host), owner);
+        }
     }
 
     #[tokio::test]
     async fn no_model_sees_the_code() {
-        let (mut h, browser) = waiting_for_code().await;
-        assert!(h.is_code("482 913") && !h.waits_for_yes().unwrap());
-        then(&h, ("wait", json!({})));
-        then(&h, ("ask", json!({ "text": "Which year?" })));
-        let answer = text(h.decide("482 913", 401).await.unwrap());
-        assert!(browser.acts.borrow().contains(&"Code(e1, 482913)".into()));
-        h.preview_arrived(401).unwrap();
-        then(&h, finish());
-        let last = text(h.decide("2027", 402).await.unwrap());
+        let mut site = waiting_for_code().await;
+        assert!(site.h.is_code("482 913") && !site.h.waits_for_yes().unwrap());
+        site.then("wait", json!({}));
+        site.then("ask", json!({ "text": "Which year?" }));
+        site.now += 299;
+        let answer = site.says("482 913").await;
+        assert_eq!(site.did("Code(e1, 482913)"), 1);
+        site.finishes();
+        site.bot(TOOL, json!({ "task": "2027" }));
+        let last = site.says("2027").await;
 
-        let calls = serde_json::to_string(&*h.model.calls.borrow()).unwrap();
-        assert!(calls.contains("you typed (code)"));
-        for seen in [calls, answer, last, h.memory.everything()] {
+        let calls = [&site.h.model, &site.op.model]
+            .map(|model| serde_json::to_string(&*model.calls.borrow()).unwrap());
+        assert!(calls[1].contains("you typed (secret)"));
+        for seen in [calls.concat(), answer, last, site.h.memory.everything()] {
             assert!(
                 !seen.contains("482913") && !seen.contains("482 913"),
                 "{seen}"
@@ -1296,121 +1616,307 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_code_stops_without_reaching_a_model() {
-        for (answer, arrived) in [
-            ("482913", 402),
-            ("it is 482913", 102),
-            ("482913\nthanks", 102),
-        ] {
-            let (mut h, browser) = waiting_for_code().await;
-            let before = h.model.calls.borrow().len();
-            let decision = h.decide(answer, arrived).await.unwrap();
-            assert!(matches!(decision, Decision::Answer(_)), "{answer}");
-            assert!(h.browsing.is_none());
-            assert_eq!(h.model.calls.borrow().len(), before);
-            assert!(
-                !browser
-                    .acts
-                    .borrow()
-                    .iter()
-                    .any(|act| act.starts_with("Code"))
-            );
+        for (answer, late) in [("482913", 300), ("it is 482913", 0), ("482913\nthanks", 0)] {
+            let mut site = waiting_for_code().await;
+            let before = site.h.model.calls.borrow().len();
+            site.now += late;
+            let told = site.says(answer).await;
+            assert!(told.contains("I stopped the sign-in"), "{told}");
+            assert_eq!(site.h.model.calls.borrow().len(), before);
+            assert_eq!(site.did("Code"), 0);
         }
-        let (mut h, _) = waiting_for_code().await;
-        let decision = h.decide("forget it", 102).await.unwrap();
-        assert!(matches!(decision, Decision::Cancelled(_)));
+        let mut site = waiting_for_code().await;
+        assert!(site.says("forget it").await.contains("I did not do it"));
     }
 
     #[tokio::test]
     async fn a_code_is_typed_only_where_it_was_asked() {
-        let (mut h, browser) = waiting_for_code().await;
-        browser.shows.borrow_mut().url = "https://evil.test/".into();
-        let answer = text(h.decide("482913", 102).await.unwrap());
-        assert!(answer.contains("stopped"));
-        assert!(
-            !browser
-                .acts
-                .borrow()
-                .iter()
-                .any(|act| act.starts_with("Code"))
-        );
+        let mut site = waiting_for_code().await;
+        site.browser.shows.borrow_mut().url = "https://evil.test/".into();
+        assert!(site.says("482913").await.contains("stopped"));
+        assert_eq!(site.did("Code"), 0);
     }
 
     #[tokio::test]
     async fn a_code_is_asked_only_right_after_the_password() {
-        let asks_code = |h: &Harness<FakeModel>| {
-            let last = h.model.tools.borrow().last().unwrap().to_string();
-            last.contains("\"name\":\"code\"")
-        };
         // Without an account.
-        let (mut h, _) = browsing(&[code(), finish()]);
-        start(&mut h).await;
-        assert!(h.browsing.is_none());
+        let (site, _) = on_form(&[code(), finish()]).await;
+        assert_eq!(site.state(), State::Open);
 
         // With a session that was still good.
         let signed_in = FakeBrowser {
             signed_in: true,
             ..Default::default()
         };
-        let (mut h, _) = school(grades(), signed_in).await;
-        then(&h, code());
-        then(&h, finish());
-        h.decide("yes", 101).await.unwrap();
-        assert!(h.browsing.is_none() && !asks_code(&h));
+        let (mut site, _) = school(grades(), signed_in).await;
+        site.then(code().0, code().1);
+        site.finishes();
+        site.says("yes").await;
+        assert_eq!(site.state(), State::Open);
 
         // After it went on to do something else, and a second time.
         for first in [("open", json!({ "address": "e3" })), code()] {
-            let (mut h, _) = school(grades(), FakeBrowser::default()).await;
-            then(&h, first.clone());
+            let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+            site.then(first.0, first.1);
             if first.0 == "code" {
-                h.decide("yes", 101).await.unwrap();
-                h.preview_arrived(101).unwrap();
+                site.says("yes").await;
             }
-            then(&h, code());
-            then(&h, finish());
+            site.then(code().0, code().1);
+            site.finishes();
             let answer = if first.0 == "code" { "482913" } else { "yes" };
-            h.decide(answer, 102).await.unwrap();
-            assert!(h.browsing.is_none() && !asks_code(&h), "{}", first.0);
+            site.says(answer).await;
+            assert_eq!(site.state(), State::Open, "{}", first.0);
         }
     }
 
     #[tokio::test]
     async fn waits_for_an_approval_on_the_phone() {
-        let (mut h, _) = school(grades(), FakeBrowser::default()).await;
-        then(&h, ("approve", json!({})));
-        let asked = text(h.decide("yes", 101).await.unwrap());
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.then("approve", json!({}));
+        let asked = site.says("yes").await;
         assert!(asked.contains("approve it on your phone") && asked.contains("*school*"));
-        h.preview_arrived(101).unwrap();
-        then(&h, finish());
-        let answer = text(h.decide("ok", 102).await.unwrap());
-        assert!(answer.contains("It was sent"));
+        site.finishes();
+        assert!(site.says("ok").await.contains("It was sent"));
     }
 
     #[tokio::test]
     async fn no_picture_with_a_password_on_it() {
-        let (mut h, browser) = browsing(&[("show", json!({})), click()]);
-        h.browser = Box::new(FakeBrowser {
+        let mut site = school_page(FakeBrowser {
             password: true,
-            ..browser
+            ..Default::default()
         });
-        start(&mut h).await;
-        assert!(h.browsing.is_some() && h.picture.is_none());
+        site.then("show", json!({}));
+        site.then(click().0, click().1);
+        site.bot(TOOL, json!({ "task": "send it", "url": HOME }));
+        site.says(HOME).await;
+        assert!(site.state() == State::Yes && site.pictures.is_empty());
     }
 
     #[tokio::test]
     async fn accounts_are_listed_and_signed_out_by_the_owner() {
-        let (mut h, browser) = school(grades(), FakeBrowser::default()).await;
-        let list = h.handle(&Person::Owner, "/accounts").await.unwrap();
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.says("no").await;
+        let list = site.says("/accounts").await;
         assert!(list.contains("- school: school.test") && list.contains("- shop: shop.test"));
-        let out = h.handle(&Person::Owner, "/accounts signout school").await;
-        assert!(out.unwrap().contains("still saved"));
-        h.handle(&Person::Owner, "/accounts signout bank")
-            .await
-            .unwrap();
-        assert_eq!(*browser.acts.borrow(), ["SignOut(school)"]);
-        let denied = h.handle(&contact("1", "Ana"), "/accounts").await.unwrap();
+        let out = site.says("/accounts signout school").await;
+        assert!(out.contains("still saved"));
+        site.says("/accounts signout bank").await;
+        assert_eq!(*site.browser.acts.borrow(), ["SignOut(school)"]);
+        let ana = contact("1", "Ana");
+        let denied = site.h.handle(&ana, "/accounts").await.unwrap();
         assert!(denied.contains("Only my owner"));
-        h.handle(&contact("1", "Ana"), "hi").await.unwrap();
-        let tools = h.model.tools.borrow().last().unwrap().to_string();
+        site.h.handle(&ana, "hi").await.unwrap();
+        let tools = site.h.model.tools.borrow().last().unwrap().to_string();
         assert!(!tools.contains("school"));
+    }
+
+    const PASSWORD: &str = "walrus Pass";
+
+    /// The sign-in page of a site whose account is not known.
+    async fn at_login(browser: FakeBrowser) -> (Site, String) {
+        let mut site = school_page(browser);
+        site.browser.shows.borrow_mut().url = format!("{SIGN_IN}?visit=7");
+        site.bot(
+            TOOL,
+            json!({ "task": "see my grades", "url": "https://school.test" }),
+        );
+        site.then("login", json!({}));
+        let told = site.says("see my grades at school").await;
+        (site, told)
+    }
+
+    #[tokio::test]
+    async fn signs_in_with_what_the_owner_sends_and_no_model_sees_it() {
+        let (mut site, asked) = at_login(FakeBrowser::default()).await;
+        assert!(asked.contains("I am at *school.test*") && asked.contains("/login user password"));
+        assert_eq!((site.state(), site.pictures.len()), (State::Login, 1));
+        // Talking about something else changes nothing.
+        site.says("wait, who won yesterday?").await;
+        assert_eq!(site.state(), State::Login);
+
+        let before = site.h.model.calls.borrow().len();
+        site.then(code().0, code().1);
+        let told = site.says(&format!("/Login joe {PASSWORD}")).await;
+        assert!(told.contains("asks for a code"), "{told}");
+        assert!(!told.contains("I did not do it"), "{told}");
+        assert_eq!(
+            site.did(&format!("Login(school, {SIGN_IN}, joe, {PASSWORD})")),
+            1
+        );
+        assert_eq!(site.h.model.calls.borrow().len(), before);
+        site.finishes();
+        let last = site.says("482913").await;
+        assert!(last.contains("It was sent") && site.did("Keep(school)") > 0);
+
+        let calls = [&site.h.model, &site.op.model]
+            .map(|model| serde_json::to_string(&*model.calls.borrow()).unwrap());
+        assert!(calls[1].contains("wrong? (secret)"));
+        for seen in [calls.concat(), told, last, site.h.memory.everything()] {
+            assert!(!seen.contains("walrus"), "{seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_is_told_once_and_can_be_sent_again() {
+        let browser = FakeBrowser::default();
+        browser.refuses.set(true);
+        let (mut site, _) = at_login(browser).await;
+        let told = site.says(&format!("/login joe {PASSWORD}")).await;
+        assert!(
+            told.contains("/login user password") && !told.contains("walrus"),
+            "{told}"
+        );
+        assert_eq!((site.did("Login"), site.state()), (1, State::Login));
+        site.browser.refuses.set(false);
+        site.finishes();
+        assert!(
+            site.says("/login joe other-Pass")
+                .await
+                .contains("It was sent")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_password_the_page_calls_wrong_can_be_sent_again() {
+        let (mut site, _) = at_login(FakeBrowser::default()).await;
+        site.then("rejected", json!({}));
+        let told = site.says(&format!("/login joe {PASSWORD}")).await;
+        assert!(
+            told.contains("is wrong") && told.contains("/login user password"),
+            "{told}"
+        );
+        // It is not kept, and nothing else is tried.
+        assert_eq!((site.did("Login"), site.did("Forget(school)")), (1, 1));
+        assert_eq!(site.state(), State::Login);
+        // The form is opened again, because the page may only have the error.
+        site.finishes();
+        let told = site.says("/login joe other-Pass").await;
+        assert!(told.contains("It was sent"), "{told}");
+        let acts = site.browser.acts.borrow().join(" ");
+        assert!(
+            acts.contains(&format!(
+                "Open(\"{SIGN_IN}\") Login(school, {SIGN_IN}, joe, other-Pass)"
+            )),
+            "{acts}"
+        );
+
+        // One that worked before stays: the site may be wrong.
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.then("rejected", json!({}));
+        site.says("yes").await;
+        assert_eq!((site.did("Forget"), site.state()), (0, State::Login));
+    }
+
+    #[tokio::test]
+    async fn a_saved_password_that_stopped_working_can_be_replaced() {
+        let browser = FakeBrowser::default();
+        browser.refuses.set(true);
+        let (mut site, _) = school(grades(), browser).await;
+        let told = site.says("yes").await;
+        assert!(told.contains("/login user password"), "{told}");
+        site.browser.refuses.set(false);
+        site.finishes();
+        site.says(&format!("/login joe {PASSWORD}")).await;
+        assert_eq!(site.did(&format!("Login(school, {SIGN_IN}, joe")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_password_is_typed_only_on_the_site_that_was_shown() {
+        let (mut site, _) = at_login(FakeBrowser::default()).await;
+        site.browser.shows.borrow_mut().url = "https://school.evil.test/login".into();
+        let told = site.says(&format!("/login joe {PASSWORD}")).await;
+        assert!(told.contains("typed nothing"), "{told}");
+        assert_eq!((site.did("Login"), site.state()), (0, State::Open));
+    }
+
+    #[tokio::test]
+    async fn a_login_nobody_asked_for_reaches_no_model() {
+        let mut site = Site::new(FakeBrowser::default());
+        for text in [
+            format!("/login joe {PASSWORD}"),
+            format!("here: /login joe {PASSWORD}"),
+        ] {
+            assert!(site.says(&text).await.starts_with("Where?"));
+        }
+        let ana = contact("1", "Ana");
+        let denied = site.h.handle(&ana, "/login joe walrus").await.unwrap();
+        assert!(denied.contains("Only my owner"));
+        assert!(site.h.model.calls.borrow().is_empty());
+        assert!(!site.h.memory.everything().contains("walrus"));
+
+        let (mut site, _) = at_login(FakeBrowser::default()).await;
+        for text in ["/login joe", "it is /login joe walrus"] {
+            assert!(site.says(text).await.contains("/login user password"));
+        }
+        assert_eq!((site.did("Login"), site.state()), (0, State::Login));
+    }
+
+    #[tokio::test]
+    async fn some_sites_never_get_a_password() {
+        for url in [
+            "https://www.nubank.com.br/login",
+            "https://login.live.com/",
+            "http://school.test/login",
+        ] {
+            let (site, _) = on_form(&[finish()]).await;
+            let page = Page {
+                url: url.into(),
+                ..form()
+            };
+            let mut browsing = site.open.unwrap();
+            assert!(browsing.ask_login(&page, &site.browser).is_err(), "{url}");
+        }
+        assert!(!is_never_kept("accounts.google.com") && !is_never_kept("mail.google.com"));
+        let (site, _) = at_login(FakeBrowser {
+            no_vault: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(site.state(), State::Open);
+    }
+
+    #[tokio::test]
+    async fn a_known_site_only_needs_a_yes() {
+        let accounts = vec![Account {
+            name: "school".into(),
+            url: SIGN_IN.into(),
+        }];
+        let (mut site, asked) = at_login(FakeBrowser {
+            accounts,
+            signed_in: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(asked.contains("Sign in to *school*") && site.state() == State::Yes);
+        site.finishes();
+        site.says("yes").await;
+        assert_eq!(site.did("Open(\"https://school.test/\")"), 2);
+
+        // Without it, the page goes on as a stranger.
+        let account = site.browser.accounts.clone();
+        let (mut site, _) = at_login(FakeBrowser {
+            accounts: account,
+            ..Default::default()
+        })
+        .await;
+        site.says("no").await;
+        assert!(site.open.as_ref().unwrap().account.is_none());
+        assert_eq!(site.did("SignIn"), 0);
+    }
+
+    #[test]
+    fn an_account_gets_a_short_name_of_its_own() {
+        let saved = |name: &str, url: &str| Account {
+            name: name.into(),
+            url: url.into(),
+        };
+        let accounts = [
+            saved("school", "https://school.other/"),
+            saved("google", "https://accounts.google.com/x"),
+        ];
+        let name = |host| account_name(host, &accounts);
+        assert_eq!(name("accounts.google.com"), "google");
+        assert_eq!(name("my.school.test"), "school-2");
+        assert_eq!(name("loja.example.com.br"), "example");
     }
 }

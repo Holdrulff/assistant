@@ -3,9 +3,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::contacts::Person;
-use crate::harness::{Command, Decision, Harness, is_yes};
+use crate::desk::Report;
+use crate::harness::{Command, Decision, Harness, is_login, is_yes};
 use crate::inbox::{Inbox, Incoming, State};
 use crate::llm::Model;
 use crate::pacer::Pacer;
@@ -42,6 +44,8 @@ pub struct Worker<M: Model, C: Channel> {
     pub inbox: Inbox,
     pub channel: C,
     pub pacer: Pacer,
+    /// What the browser's operator says.
+    pub reports: UnboundedReceiver<Report>,
     /// Failed sends in a row.
     pub failures: u32,
 }
@@ -53,7 +57,11 @@ impl<M: Model, C: Channel> Worker<M, C> {
         loop {
             while self.step().await? {}
             // Never longer: a suspended PC stops the timer, so look at the clock again.
-            let _ = tokio::time::timeout(MAX_NAP, wake.notified()).await;
+            let nap = tokio::time::timeout(MAX_NAP, wake.notified());
+            tokio::select! {
+                _ = nap => {}
+                Some(report) = self.reports.recv() => self.tell(report).await?,
+            }
         }
     }
 
@@ -72,7 +80,10 @@ impl<M: Model, C: Channel> Worker<M, C> {
     /// Sends one task or answers one person. Returns false when there is nothing to do.
     async fn step(&mut self) -> Result<bool> {
         self.harness.queue_summary(unix_now()?)?;
-        self.harness.drop_expired(unix_now()?);
+        if let Ok(report) = self.reports.try_recv() {
+            self.tell(report).await?;
+            return Ok(true);
+        }
         if let Some(task) = self.harness.tasks.due(unix_now()?)? {
             self.fire(&task).await?;
             self.check_failures()?;
@@ -84,7 +95,9 @@ impl<M: Model, C: Channel> Worker<M, C> {
         // Still pending until the send starts, so a crash here just redoes the work.
         let batch = self.collect(&first).await?;
         self.channel.ready().await;
-        let sends = self.answer(&first, &batch).await?;
+        let mut sends = self.answer(&first, &batch).await?;
+        // What the browser does is told when it is done.
+        sends.retain(|(_, text)| !text.is_empty());
         if sends.is_empty() {
             self.set_state(&batch, State::Completed)?;
             return Ok(true);
@@ -92,11 +105,6 @@ impl<M: Model, C: Channel> Worker<M, C> {
 
         self.channel.ready().await;
         self.set_state(&batch, State::Sending)?;
-        if let Some((site, picture)) = self.harness.picture.take() {
-            self.deliver_picture(&first.chat, &picture, &site).await?;
-            self.pause().await?;
-            self.channel.ready().await;
-        }
         let mut state = State::Completed;
         let mut lost = Vec::new();
         for (index, (chat, text)) in sends.iter().enumerate() {
@@ -129,6 +137,30 @@ impl<M: Model, C: Channel> Worker<M, C> {
         }
         self.check_failures()?;
         Ok(true)
+    }
+
+    /// Passes on what the browser's operator says.
+    async fn tell(&mut self, report: Report) -> Result<()> {
+        let (Some(report), Some(owner)) =
+            (self.harness.take_report(report)?, self.inbox.owner_chat()?)
+        else {
+            return Ok(());
+        };
+        self.pause().await?;
+        self.channel.ready().await;
+        if let Some(picture) = &report.picture {
+            self.deliver_picture(&owner, picture, &report.site).await?;
+            if report.text.is_empty() {
+                return self.check_failures();
+            }
+            self.pause().await?;
+            self.channel.ready().await;
+        }
+        match self.deliver(&owner, &report.text).await? {
+            true => self.harness.report_arrived(unix_now()?)?,
+            false => self.harness.report_lost()?,
+        }
+        self.check_failures()
     }
 
     fn check_failures(&self) -> Result<()> {
@@ -216,6 +248,10 @@ impl<M: Model, C: Channel> Worker<M, C> {
 
     /// Waits until the person stops writing, then returns what to answer together.
     async fn collect(&self, first: &Incoming) -> Result<Vec<Incoming>> {
+        // Nothing is sent for it, and waiting would let the browser go on.
+        if first.person == Person::Owner && self.harness.is_stop(&first.text) {
+            return Ok(vec![first.clone()]);
+        }
         let mut batch = self.inbox.pending_from(&first.person)?;
         for _ in 0..MAX_WAITS {
             if !first.person.is_instinct() {
@@ -247,18 +283,20 @@ impl<M: Model, C: Channel> Worker<M, C> {
         first: &Incoming,
         batch: &[Incoming],
     ) -> Result<Vec<(String, String)>> {
-        if first.person != Person::Owner {
-            return self.answer_message(first, batch).await;
-        }
-        let arrived = self.inbox.arrived_at(&first.id)?;
         let texts: Vec<_> = batch.iter().map(|m| m.text.as_str()).collect();
         let text = texts.join("\n");
-        if self.harness.is_code(&text) {
+        // Before it is used, and whoever wrote it.
+        let owner = first.person == Person::Owner;
+        if is_login(&text) || (owner && self.harness.is_code(&text)) {
             for message in batch {
                 self.inbox.erase(&message.id)?;
             }
         }
-        let note = match self.harness.decide(&text, arrived).await? {
+        if !owner {
+            return self.answer_message(first, batch).await;
+        }
+        let arrived = self.inbox.arrived_at(&first.id)?;
+        let note = match self.harness.decide(&text, arrived)? {
             Decision::Answer(text) => return Ok(vec![(first.chat.clone(), text)]),
             Decision::Cancelled(note) => note,
             Decision::None => return self.answer_message(first, batch).await,
@@ -380,11 +418,14 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::contacts::tests::contact;
-    use crate::harness::tests::{FakeModel, TRUSTED, harness};
+    use crate::harness::tests::{FakeBrowser, FakeModel, TRUSTED, harness};
     use crate::inbox::tests::{TempDb, message, message_from};
     use crate::memory::NewFact;
+    use crate::operator::tests::operator;
     use crate::pacer::tests::pacer;
     use crate::tasks::Tasks;
     use crate::tools::tests::call;
@@ -429,6 +470,7 @@ mod tests {
             inbox: Inbox::open(path).unwrap(),
             channel,
             pacer: pacer(path, 100, 100),
+            reports: tokio::sync::mpsc::unbounded_channel().1,
             failures: 0,
         }
     }
@@ -831,82 +873,134 @@ mod tests {
         assert_eq!(sent(&w), pairs(&[("owner", "Instinct: found")]));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_waiting_site_does_not_stop_the_bot() {
-        let mut w = ready_worker(FakeChannel::default()).await;
-        let browser = crate::harness::tests::FakeBrowser::default();
+    /// A worker and an operator side by side, on a page with one button and one field.
+    async fn with_operator(
+        browser: FakeBrowser,
+        asks: &[(&str, Value)],
+        script: impl AsyncFnOnce(&mut Worker<FakeModel, FakeChannel>),
+    ) {
         *browser.shows.borrow_mut() = crate::browser::Page {
-            url: "https://shop.test/".into(),
-            elements: "- button \"Send\" [ref=e4]".into(),
+            url: "https://school.test/".into(),
+            elements: "- button \"Send\" [ref=e4]\n- textbox \"Code\" [ref=e1]".into(),
             text: String::new(),
         };
-        w.harness.browser = Box::new(browser.clone());
-        let link = "https://shop.test/";
-        for (tool, arguments) in [
-            (
-                "browse",
-                serde_json::json!({ "task": "send it", "url": link }),
-            ),
-            ("click", serde_json::json!({ "element": "e4" })),
-        ] {
-            let ask = call(tool, arguments);
-            w.harness.model.asks.borrow_mut().push_back(ask);
+        let mut w = ready_worker(FakeChannel::default()).await;
+        let (op, desk, orders, reports) = operator(&browser, ":memory:");
+        w.harness.browser = Box::new(browser);
+        (w.harness.desk, w.reports) = (desk, reports);
+        for (name, asked) in asks {
+            let ask = call(name, asked.clone());
+            op.model.asks.borrow_mut().push_back(ask);
         }
-        says(&mut w, Person::Owner, "owner", &format!("send {link}")).await;
-        let first = sent(&w);
-        assert_eq!(first[0], pairs(&[("owner", "[picture 🌐 shop.test]")])[0]);
-        assert!(first[1].1.contains("Press: button \"Send\""));
+        let ask = json!({ "task": "send it", "url": "https://school.test" });
+        let asks = &w.harness.model.asks;
+        asks.borrow_mut().push_back(call("browse", ask));
+        says(&mut w, Person::Owner, "owner", "open my school").await;
+        assert!(sent(&w)[0].1.contains("🔗 https://school.test/"));
+        tokio::select! {
+            () = op.run(orders) => unreachable!(),
+            () = script(&mut w) => {}
+        }
+    }
 
-        says(&mut w, contact("1", "Ana"), "ana", "yes").await;
-        assert_eq!(sent(&w)[0].0, "ana");
-        assert_eq!(browser.acts.borrow().len(), 1);
+    /// Passes on the next report. What was asked counts as read 5 seconds ago.
+    async fn hears(w: &mut Worker<FakeModel, FakeChannel>) -> Vec<(String, String)> {
+        let report = w.reports.recv().await.unwrap();
+        w.tell(report).await.unwrap();
+        if let Some(shown) = &mut w.harness.desk.shown {
+            *shown -= 5;
+        }
+        sent(w)
+    }
 
-        w.harness.browsing.as_mut().unwrap().shown = Some(unix_now().unwrap() - 5);
-        says(&mut w, Person::Owner, "owner", "yes").await;
-        assert_eq!(browser.acts.borrow()[1], "Click(\"e4\")");
-        assert_eq!(sent(&w).len(), 1);
+    fn slow() -> FakeBrowser {
+        FakeBrowser {
+            slow: Duration::from_secs(60),
+            ..Default::default()
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_code_is_erased_from_the_inbox() {
-        use serde_json::json;
-        let mut w = ready_worker(FakeChannel::default()).await;
-        let browser = crate::harness::tests::FakeBrowser {
-            accounts: vec![crate::browser::Account {
-                name: "school".into(),
-                url: "https://school.test/login".into(),
-            }],
-            ..Default::default()
-        };
-        *browser.shows.borrow_mut() = crate::browser::Page {
-            url: "https://school.test/code".into(),
-            elements: "- textbox \"Code\" [ref=e1]".into(),
-            text: String::new(),
-        };
-        w.harness.browser = Box::new(browser.clone());
-        let ask = |w: &Worker<FakeModel, FakeChannel>, tool, asked| {
-            let ask = call(tool, asked);
-            w.harness.model.asks.borrow_mut().push_back(ask);
-        };
-        let earlier = |w: &mut Worker<FakeModel, FakeChannel>| {
-            w.harness.browsing.as_mut().unwrap().shown = Some(unix_now().unwrap() - 5);
-        };
-        ask(
-            &w,
-            "browse",
-            json!({ "task": "grades", "account": "school" }),
-        );
-        says(&mut w, Person::Owner, "owner", "my grades").await;
-        earlier(&mut w);
-        ask(&w, "code", json!({ "element": "e1" }));
-        says(&mut w, Person::Owner, "owner", "yes").await;
-        earlier(&mut w);
-        ask(&w, "finish", json!({ "text": "All good" }));
-        says(&mut w, Person::Owner, "owner", "482913").await;
-        assert!(browser.acts.borrow().contains(&"Code(e1, 482913)".into()));
-        assert_eq!(w.inbox.text("owner 482913"), "");
-        assert_eq!(w.inbox.state("owner 482913"), "completed");
-        assert!(sent(&w).last().unwrap().1.contains("All good"));
+    async fn talks_while_the_browser_works() {
+        let browser = slow();
+        let acts = browser.acts.clone();
+        let asks = [
+            ("click", json!({ "element": "e4", "effect": "sends" })),
+            ("finish", json!({ "text": "It was sent" })),
+        ];
+        with_operator(browser, &asks, async |w| {
+            for (who, chat) in [(contact("1", "Ana"), "ana"), (Person::Owner, "owner")] {
+                says(w, who, chat, "how are you?").await;
+                assert_eq!(sent(w)[0].0, chat);
+            }
+            assert!(acts.borrow().is_empty());
+
+            let asked = hears(w).await;
+            assert_eq!(asked[0], pairs(&[("owner", "[picture 🌐 school.test]")])[0]);
+            assert!(asked[1].1.contains("Press: button \"Send\""));
+            says(w, contact("1", "Ana"), "ana", "yes").await;
+            assert_eq!(sent(w)[0].0, "ana");
+            assert_eq!(acts.borrow().len(), 1);
+
+            says(w, Person::Owner, "owner", "yes").await;
+            assert!(sent(w).is_empty());
+            assert!(hears(w).await[0].1.contains("It was sent"));
+            assert_eq!(acts.borrow()[1], "Click(\"e4\")");
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_reaches_the_browser_at_once() {
+        let browser = slow();
+        let acts = browser.acts.clone();
+        with_operator(browser, &[], async |w| {
+            let start = tokio::time::Instant::now();
+            says(w, Person::Owner, "owner", "Para!").await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert!(hears(w).await[0].1.contains("Stopped"));
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            assert!(acts.borrow().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_that_did_not_arrive_cannot_be_answered() {
+        let asks = [("click", json!({ "element": "e4", "effect": "sends" }))];
+        with_operator(FakeBrowser::default(), &asks, async |w| {
+            w.channel.fail = true;
+            hears(w).await;
+            assert!(!w.harness.waits_for_yes().unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passwords_and_codes_are_erased_from_the_inbox() {
+        let browser = FakeBrowser::default();
+        let acts = browser.acts.clone();
+        let asks = [
+            ("login", json!({})),
+            ("code", json!({ "element": "e1" })),
+            ("finish", json!({ "text": "All good" })),
+        ];
+        with_operator(browser, &asks, async |w| {
+            hears(w).await;
+            says(w, Person::Owner, "owner", "/login joe walrus Pass").await;
+            assert!(hears(w).await.last().unwrap().1.contains("code"));
+            says(w, Person::Owner, "owner", "482913").await;
+            assert!(hears(w).await[0].1.contains("All good"));
+            for id in ["owner /login joe walrus Pass", "owner 482913"] {
+                assert_eq!(w.inbox.text(id), "");
+                assert_eq!(w.inbox.state(id), "completed");
+            }
+            assert!(acts.borrow().contains(&"Code(e1, 482913)".into()));
+            // Also from someone who may not use it.
+            says(w, contact("1", "Ana"), "ana", "my /login joe walrus").await;
+            assert_eq!(w.inbox.text("ana my /login joe walrus"), "");
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

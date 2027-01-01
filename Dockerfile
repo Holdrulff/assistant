@@ -2,6 +2,7 @@ FROM rust:1.96-slim-trixie AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY container/never ./container/never
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/app/target \
     cargo build --release --locked && cp target/release/assistant /assistant
 
@@ -23,6 +24,7 @@ ADD --checksum=sha256:6021eda5f2c95e37c7fc1966debccf3714f8740e2784ed9e9d0087b21a
     https://github.com/stripe/smokescreen/releases/download/v1.0.1/smokescreen_v1.0.1_linux_amd64.tar.gz /tmp/smokescreen.tar.gz
 RUN tar -xzf /tmp/smokescreen.tar.gz -C /usr/local/bin --strip-components=1 --wildcards "*/smokescreen" && rm /tmp/smokescreen.tar.gz
 COPY --chmod=755 container/start container/account container/start-browser container/as-user container/browser-session container/chromium-sandboxed /usr/local/bin/
+COPY container/never /usr/local/share/never-kept
 COPY --from=build /assistant /usr/local/bin/assistant
 # Starts as root only to lock the browser in. The bot runs as "bot".
 ENTRYPOINT ["start"]

@@ -1,14 +1,19 @@
 use std::io::{self, Write};
 
 use anyhow::Result;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::contacts::Person;
+use crate::desk::{Report, State};
 use crate::harness::{Decision, Harness};
 use crate::llm::Model;
 use crate::tasks::unix_now;
 
 /// Chat without WhatsApp, to try things out.
-pub async fn run(mut harness: Harness<impl Model>) -> Result<()> {
+pub async fn run(
+    mut harness: Harness<impl Model>,
+    mut reports: UnboundedReceiver<Report>,
+) -> Result<()> {
     println!("Go ahead. To leave: /quit");
     let mut line = String::new();
     loop {
@@ -23,7 +28,7 @@ pub async fn run(mut harness: Harness<impl Model>) -> Result<()> {
             "/quit" => break,
             question => {
                 let now = unix_now()?;
-                let answer = match harness.decide(question, now).await? {
+                let answer = match harness.decide(question, now)? {
                     Decision::Answer(text) => Ok(text),
                     Decision::Cancelled(note) => {
                         println!("\nbot> {note}");
@@ -31,17 +36,30 @@ pub async fn run(mut harness: Harness<impl Model>) -> Result<()> {
                     }
                     Decision::None => harness.handle(&Person::Owner, question).await,
                 };
-                if let Some((site, picture)) = harness.picture.take() {
-                    println!("\n(picture of {site}, {} bytes)", picture.len());
-                }
                 match answer {
+                    Ok(answer) if answer.is_empty() => {}
                     Ok(answer) => println!("\nbot> {answer}"),
                     // One bad call must not end the chat.
                     Err(error) => eprintln!("\nerror> {error:#}"),
                 }
                 // Messages are not sent from here, so they cannot be confirmed. Buttons can.
                 harness.tasks.drop_proposal()?;
-                harness.preview_arrived(unix_now()? - 1)?;
+                // Reading the keyboard stops everything else, so here the browser works alone.
+                while harness.desk.state == State::Working {
+                    let Some(report) = reports.recv().await else {
+                        break;
+                    };
+                    let Some(report) = harness.take_report(report)? else {
+                        continue;
+                    };
+                    if let Some(picture) = &report.picture {
+                        println!("\n(picture of {}, {} bytes)", report.site, picture.len());
+                    }
+                    if !report.text.is_empty() {
+                        println!("\nbot> {}", report.text);
+                    }
+                    harness.report_arrived(unix_now()? - 1)?;
+                }
             }
         }
     }

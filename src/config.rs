@@ -3,8 +3,10 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::contacts::full_number;
+use crate::memory::Message;
 
 /// Settings read from environment variables. Only the API key is required.
 pub struct Config {
@@ -30,6 +32,7 @@ pub struct Config {
     pub limits: Limits,
 }
 
+#[derive(Clone)]
 pub struct Limits {
     pub history_messages: u32,
     pub max_output_tokens: u32,
@@ -37,6 +40,23 @@ pub struct Limits {
     /// US$ per 1 million tokens.
     pub input_price: f64,
     pub output_price: f64,
+}
+
+impl Limits {
+    pub fn cost(&self, input_tokens: u32, output_tokens: u32) -> f64 {
+        (f64::from(input_tokens) * self.input_price + f64::from(output_tokens) * self.output_price)
+            / 1_000_000.0
+    }
+
+    /// Upper bound: a token is at least one byte, and the JSON around each message covers
+    /// the few that the API adds.
+    pub fn worst_case(&self, messages: &[Message], tools: &Value) -> Result<f64> {
+        let bytes = serde_json::to_string(messages)?.len() + tools.to_string().len();
+        Ok(self.cost(
+            u32::try_from(bytes).unwrap_or(u32::MAX),
+            self.max_output_tokens,
+        ))
+    }
 }
 
 impl Config {
@@ -90,7 +110,7 @@ impl Config {
                 history_messages: var(&lookup, "MAX_HISTORY_MESSAGES", 12)?,
                 // Thinking counts as output too.
                 max_output_tokens: var(&lookup, "MAX_OUTPUT_TOKENS", 2048)?,
-                daily_budget_usd: money(&lookup, "DAILY_BUDGET_USD", 0.10)?,
+                daily_budget_usd: money(&lookup, "DAILY_BUDGET_USD", 0.25)?,
                 // Peak prices, so the budget never undercounts.
                 input_price: money(&lookup, "INPUT_PRICE_USD", 0.30)?,
                 output_price: money(&lookup, "OUTPUT_PRICE_USD", 1.20)?,
@@ -203,7 +223,7 @@ mod tests {
         let config = load(&[("DEEPSEEK_API_KEY", " k "), ("DEEPSEEK_MODEL", "")]).unwrap();
         assert_eq!(config.api_key, "k");
         assert_eq!(config.model, "deepseek-flash");
-        assert_eq!(config.limits.daily_budget_usd, 0.10);
+        assert_eq!(config.limits.daily_budget_usd, 0.25);
     }
 
     #[test]
