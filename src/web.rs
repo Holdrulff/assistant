@@ -46,9 +46,14 @@ pub fn definition() -> Value {
 /// The links in the question. Each must be one the person wrote: an address made up by a
 /// malicious text could carry private data to its owner.
 pub fn check_links(question: &str, written: &[&str]) -> Result<Vec<String>> {
-    let known: Vec<_> = written.iter().flat_map(|text| words(text)).collect();
+    let plain = |link: &str| link.trim_end_matches('/').to_string();
+    let known: Vec<_> = written
+        .iter()
+        .flat_map(|text| words(text))
+        .map(plain)
+        .collect();
     let links: Vec<_> = words(question).filter(|word| is_link(word)).collect();
-    if let Some(link) = links.iter().find(|link| !known.contains(link)) {
+    if let Some(link) = links.iter().find(|link| !known.contains(&plain(link))) {
         bail!("the person did not write {link}: ask without it, or ask them for the link");
     }
     Ok(links.into_iter().map(String::from).collect())
@@ -191,6 +196,14 @@ mod tests {
             input_tokens: 1,
             output_tokens: 1,
         }
+    }
+
+    #[test]
+    fn a_slash_at_the_end_does_not_make_another_link() {
+        let check = |asked, wrote| check_links(asked, &[wrote]).is_ok();
+        assert!(check("https://a.com/page/", "see https://a.com/page"));
+        assert!(check("https://a.com", "see https://a.com/"));
+        assert!(!check("https://a.com/page/x", "see https://a.com/page"));
     }
 
     #[test]

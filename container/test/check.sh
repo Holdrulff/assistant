@@ -51,6 +51,8 @@ check "the bot runs as its own user" test -n "$bot"
 check "no program keeps a privilege" test -z "$(inside sh -c 'grep -h CapEff $(ps -eo user,pid --no-headers | awk "\$1 != \"root\" {print \"/proc/\" \$2 \"/status\"}") | grep -v 0000000000000000')"
 check "reads a page made by javascript" shows http://site/page "written by javascript"
 
+check "reads a text that comes later" shows http://site/late "written later"
+
 # While a page is open: afterwards everything is closed.
 open=$(text_of http://site/page 30 '
   ps -eo args | grep -q "[c]hromium --type=renderer" && echo "chromium runs"

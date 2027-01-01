@@ -306,7 +306,7 @@ async fn in_time<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     work.context("the page took too long")?
 }
 
-/// Uses only these three tools. The browser offers others, such as running code in the page,
+/// Uses only these four tools. The browser offers others, such as running code in the page,
 /// which this file never calls.
 async fn read_page(
     socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -314,6 +314,8 @@ async fn read_page(
 ) -> Result<String> {
     let browser = ().serve(tokio::io::split(socket)).await?;
     call(&browser, "agent_browser_open", json!({ "url": url })).await?;
+    // Many pages bring their text only after they open.
+    call(&browser, "agent_browser_wait_ms", json!({ "ms": 3_000 })).await?;
     let text = call(
         &browser,
         "agent_browser_get_text",
@@ -415,6 +417,7 @@ mod tests {
             calls,
             [
                 r#"agent_browser_open {"url":"https://a.com/?q=\"x\""}"#,
+                r#"agent_browser_wait_ms {"ms":3000}"#,
                 r#"agent_browser_get_text {"selector":"body"}"#,
                 "agent_browser_close {}",
             ]
@@ -494,6 +497,31 @@ mod tests {
         drop(session);
         let calls = server.await.unwrap();
         assert!(!calls.iter().any(|call| call.contains("auth_login")));
+    }
+
+    #[tokio::test]
+    async fn a_password_on_a_second_page_is_tried_after_enter() {
+        let (session, server) = open(|tool| match tool {
+            "agent_browser_get_url" => says("https://school.test/login"),
+            "agent_browser_auth_login" => Some(json!({
+                "content": [{
+                    "type": "text",
+                    "text": "Could not find the password field on the login page",
+                }],
+                "isError": true,
+            })),
+            _ => says("false"),
+        })
+        .await;
+        // This fake never finds it, so the second try fails too, and is the last.
+        assert!(session.sign_in(&account()).await.is_err());
+        drop(session);
+        let calls = server.await.unwrap();
+        let first = calls.iter().position(|call| call.contains("auth_login"));
+        let after = &calls[first.unwrap() + 1..];
+        assert!(after[0].contains("press") && after[0].contains("Enter"));
+        assert!(after[2].contains("auth_login") && after[2].contains("--username-selector"));
+        assert_eq!(after.len(), 3);
     }
 
     #[tokio::test]
