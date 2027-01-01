@@ -10,7 +10,7 @@ name=browser-check-$$
 failed=0
 
 cleanup() {
-  docker rm -f "$name" "$name-site" >/dev/null 2>&1
+  docker rm -fv "$name" "$name-site" "$name-stop" >/dev/null 2>&1
   docker network rm "$name" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -31,6 +31,17 @@ bot_pid() { inside pgrep -u bot -x assistant; }
 vault_key=$(printf 'ab%.0s' {1..32})
 password=made-up-Pass-9
 
+# The real ones, so that a permission missing there fails here.
+caps=()
+for cap in $(sed -n 's/^ *cap_add: \[\(.*\)\].*/\1/p' "$here/../../docker-compose.yml" | tr -d ','); do
+  caps+=(--cap-add "$cap")
+done
+
+# The bot itself, with a made-up number and no network. It is stopped at the end.
+docker run -d --name "$name-stop" --init --network none --cap-drop ALL "${caps[@]}" \
+  --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
+  -e DEEPSEEK_API_KEY=made-up-key -e ALLOWED_WHATSAPP_NUMBER=5500000000000 "$image" >/dev/null
+
 docker network create --internal "$name" >/dev/null
 docker run -d --name "$name-site" --network "$name" --network-alias site \
   -v "$here/site:/site:ro" --entrypoint sh "$image" -c \
@@ -39,7 +50,7 @@ site=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end
 
 # The test site has a private address, so this proxy lets port 80 of it through, and only that.
 docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" \
-  --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add NET_ADMIN --cap-add CHOWN \
+  --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
   --memory 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
   --entrypoint sh "$image" -c "printf '#!/bin/sh\nexec /usr/local/bin/smokescreen \"\$@\" --allow-address $site:80\n' > /usr/local/sbin/smokescreen
@@ -113,5 +124,9 @@ check "works after it" shows http://site/page "written by javascript"
 inside pkill -x smokescreen 2>/dev/null || as proxy pkill -x smokescreen
 check "without the proxy the browser is offline, not free" not shows http://site/page "written by"
 
-[ "$failed" = 0 ] || docker logs "$name" 2>&1 | tail -20
+docker stop "$name-stop" >/dev/null
+check "the bot closes by itself when it is told to stop" grep -q "^Shutting down" <<<"$(docker logs "$name-stop" 2>&1)"
+check "and without an error" test "$(docker inspect -f '{{.State.ExitCode}}' "$name-stop")" = 0
+
+[ "$failed" = 0 ] || for log in "$name" "$name-stop"; do docker logs "$log" 2>&1 | tail -20; done
 exit "$failed"

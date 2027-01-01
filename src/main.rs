@@ -90,8 +90,43 @@ async fn main() -> Result<()> {
         }
     };
     // Side by side on the same thread: while one waits, the other goes on.
+    side_by_side(talk, operator.run(orders)).await
+}
+
+async fn side_by_side(
+    talk: impl Future<Output = Result<()>>,
+    operator: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(talk);
     tokio::select! {
-        result = talk => result,
-        () = operator.run(orders) => bail!("the browser's operator stopped"),
+        result = &mut talk => result,
+        // It ends only when the conversation is closing. Cutting that short would leave
+        // WhatsApp half closed.
+        () = operator => talk.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_conversation_finishes_closing_after_the_operator_ends() {
+        let (desk, mut orders) = unbounded_channel::<()>();
+        let mut closed = false;
+        let talk = async {
+            // What a stop does: lets go of the desk, then takes a while to close WhatsApp.
+            drop(desk);
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            closed = true;
+            Ok(())
+        };
+        let operator = async { while orders.recv().await.is_some() {} };
+
+        side_by_side(talk, operator).await.unwrap();
+
+        assert!(closed);
     }
 }

@@ -68,7 +68,7 @@ Versions are pinned, and the two downloads are checked by SHA-256 in the Dockerf
 3. `socat` with `agent-browser mcp`, with a clean environment (`env -i`).
 4. The bot. If the browser part fails to start, the bot runs without it and says so in the log.
 
-**Compose:** `init: true`, `cap_drop: ALL`, then only `SETUID`, `SETGID`, `SETPCAP`, `NET_ADMIN` and `CHOWN` for the script, which its programs do not keep; `no-new-privileges`; 1 GB of memory; 256 MB of `/dev/shm`; our `seccomp` profile.
+**Compose:** `init: true`, `cap_drop: ALL`, then only `SETUID`, `SETGID`, `SETPCAP`, `NET_ADMIN` and `CHOWN` for the script, and `KILL` so that `docker stop` reaches the bot. Its programs do not keep them; `no-new-privileges`; 1 GB of memory; 256 MB of `/dev/shm`; our `seccomp` profile.
 
 ### Traps found in the test
 
