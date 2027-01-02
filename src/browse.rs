@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::browser::{Account, Action, Browser, Page, Session};
 use crate::desk::State;
 use crate::llm::ToolCall;
-use crate::memory::Message;
+use crate::memory::{Memory, Message};
 
 pub const TOOL: &str = "browse";
 pub const CLOSE: &str = "close_browser";
@@ -125,6 +125,10 @@ pub struct Browsing {
     secrets: HashSet<String>,
     /// The address that the task started on.
     start: String,
+    /// The address that led to this page. None after a button.
+    door: Option<String>,
+    /// The one that led to the sign-in page, if it is not there.
+    entrance: Option<String>,
     /// The page of the last picture, until the owner asks for something else.
     shown: Option<Page>,
     /// The last page the operator saw.
@@ -210,15 +214,14 @@ pub fn definition(accounts: &[Account]) -> Value {
         },
     }});
     if !accounts.is_empty() {
-        let list = accounts
-            .iter()
-            .map(|account| format!("{}: {}", account.name, site(&account.url)));
+        let list = accounts.iter().map(describe);
         let names: Vec<_> = accounts.iter().map(|account| &account.name).collect();
         definition["function"]["parameters"]["properties"]["account"] = json!({
             "type": "string",
             "enum": names,
             "description": format!(
-                "Only when the task needs to be signed in to one of these sites. {}",
+                "Only when the task needs to be signed in to one of these sites. For another site \
+                 that uses the same sign-in, send its url instead. {}",
                 list.collect::<Vec<_>>().join("; ")
             ),
         });
@@ -323,7 +326,9 @@ fn actions(signing_in: bool, signed_in: bool) -> Value {
         actions.push(action(
             "login",
             "When the task needs the person's account and the page that asks for the user name is \
-             open: have the program ask them to sign in.",
+             open: have the program ask them to sign in. If the page has more than one way in, such \
+             as a form for old users and a button that leads to the school's or company's own \
+             sign-in, first go to the one in the task or, if it does not say, to the main one.",
             &[],
         ));
     }
@@ -363,6 +368,8 @@ impl Browsing {
             new_password: false,
             secrets: HashSet::new(),
             start: String::new(),
+            door: None,
+            entrance: None,
             shown: None,
             seen: None,
             first_page: None,
@@ -372,6 +379,7 @@ impl Browsing {
 
     pub async fn open(&mut self, url: &str) -> Result<()> {
         self.start = url.into();
+        self.door = Some(url.into());
         self.session.act(Action::Open(url.into())).await
     }
 
@@ -384,7 +392,8 @@ impl Browsing {
     ) -> Self {
         let preview = sign_in_preview(&account, task);
         Self {
-            sites: vec![site(&account.url)],
+            sites: sites_of(&account),
+            entrance: account.door.clone(),
             account: Some(account),
             first_page,
             waiting: Waiting::Account,
@@ -491,12 +500,15 @@ impl Browsing {
         if self.account.is_some() {
             bail!("the program already signed in");
         }
-        let accounts = browser.accounts()?;
-        if let Some(account) = accounts.iter().find(|account| belongs(account, &page.url)) {
-            self.sites = vec![site(&account.url)];
+        let door = self.door.clone();
+        self.entrance = door.filter(|door| origin(door) != origin(&page.url));
+        let mut accounts = browser.accounts()?.into_iter();
+        if let Some(mut account) = accounts.find(|account| belongs(account, &page.url)) {
+            account.door = self.entrance.clone();
+            self.sites = sites_of(&account);
             self.first_page = Some(self.start.clone());
-            self.preview = sign_in_preview(account, &self.task);
-            self.account = Some(account.clone());
+            self.preview = sign_in_preview(&account, &self.task);
+            self.account = Some(account);
             self.waiting = Waiting::Account;
             return Ok(());
         }
@@ -532,7 +544,8 @@ impl Browsing {
             self.secrets.insert(password.into());
         }
         if again {
-            self.session.act(Action::Open(url.clone())).await?;
+            let address = self.entrance.clone().unwrap_or_else(|| url.clone());
+            self.session.act(Action::Open(address)).await?;
         }
         let page = self.look().await?;
         if origin(&page.url) != origin(&url) {
@@ -542,6 +555,7 @@ impl Browsing {
         let account = Account {
             name: account_name(&site(&url), accounts),
             url: without_query(&url),
+            door: self.entrance.clone(),
         };
         // If it fails they can send another one.
         self.waiting = Waiting::Login {
@@ -558,7 +572,8 @@ impl Browsing {
             "The program signed in to the person's account on {}",
             site(&url)
         ));
-        self.sites = vec![site(&url), site(&self.start)];
+        self.sites = sites_of(&account);
+        self.sites.push(site(&self.start));
         self.account = Some(account);
         self.signing_in = true;
         self.new_password = true;
@@ -648,6 +663,17 @@ impl Browsing {
         Ok(())
     }
 
+    /// Remembers what led to the sign-in page, for the next time.
+    pub fn keep_door(&self, memory: &Memory) -> Result<()> {
+        let Some(account) = &self.account else {
+            return Ok(());
+        };
+        match &account.door {
+            Some(door) => memory.set_setting(&door_key(account), door),
+            None => Ok(()),
+        }
+    }
+
     pub async fn look(&self) -> Result<Page> {
         let mut page = self.session.look().await?;
         for text in [&mut page.url, &mut page.elements, &mut page.text] {
@@ -712,6 +738,7 @@ impl Browsing {
             return Ok(());
         }
         self.session.act(Action::Click(element)).await?;
+        self.door = lines.last().and_then(|line| url_of(line)).map(String::from);
         self.log.push(format!("Pressed {name}"));
         Ok(())
     }
@@ -800,6 +827,7 @@ impl Browsing {
             "open" => {
                 let url = allowed_address(page, &asked.address)?;
                 self.check_site(&url)?;
+                self.door = Some(url.clone());
                 let done = format!("Opened {url}");
                 (Action::Open(url), done)
             }
@@ -827,9 +855,11 @@ impl Browsing {
                     self.check_site(link)?;
                 }
                 if self.needs_yes(page, button, &asked.effect) {
+                    self.door = None;
                     self.prepare_click(page, element)?;
                     return Ok(Some(Outcome::Waits(None)));
                 }
+                self.door = url_of(button).map(String::from);
                 let done = format!("Pressed {}", name_of(button));
                 (Action::Click(element), done)
             }
@@ -878,7 +908,10 @@ impl Browsing {
                 }));
             }
             "scroll" => (Action::Scroll, "Scrolled down".into()),
-            "back" => (Action::Back, "Went back".into()),
+            "back" => {
+                self.door = None;
+                (Action::Back, "Went back".into())
+            }
             "wait" => (Action::Wait, "Waited".into()),
             name => bail!("{name} is not an action, or its text is empty"),
         };
@@ -956,12 +989,40 @@ impl Browsing {
 }
 
 fn sign_in_preview(account: &Account, task: &str) -> String {
+    let (host, door) = (site(&account.url), account.door.as_deref().map(site));
+    let door = door.filter(|door| *door != host);
+    let what_for = door.map_or(String::new(), |door| format!(" for {door}"));
     format!(
-        "🔑 Sign in to *{}* ({}) and do this: {task}\n\nTo let me in, answer only \"yes\" or \
+        "🔑 Sign in to *{}* ({host}){what_for} and do this: {task}\n\nTo let me in, answer only \"yes\" or \
          \"sim\". I ask again before I send, delete, buy or publish anything.",
         account.name,
-        site(&account.url)
     )
+}
+
+/// Where its password goes, and the site that leads there.
+fn sites_of(account: &Account) -> Vec<String> {
+    let addresses = std::iter::once(&account.url).chain(&account.door);
+    addresses.map(|url| site(url)).collect()
+}
+
+/// For the person and the main model.
+pub fn describe(account: &Account) -> String {
+    let sites = sites_of(account);
+    let door = sites.get(1).filter(|door| **door != sites[0]);
+    let what_for = door.map_or(String::new(), |door| format!(", for {door}"));
+    format!("{}: {}{what_for}", account.name, sites[0])
+}
+
+/// Where the door of an account is remembered: the vault has no place for it. Another account
+/// with the same name does not get it.
+fn door_key(account: &Account) -> String {
+    format!("door:{}:{}", account.name, site(&account.url))
+}
+
+/// Adds the door that each one had the last time.
+pub fn with_door(mut account: Account, memory: &Memory) -> Result<Account> {
+    account.door = memory.setting(&door_key(&account))?;
+    Ok(account)
 }
 
 /// The line that describes an element. A page could write a false line in a text of its own,
@@ -1030,6 +1091,11 @@ fn url_of(line: &str) -> Option<&str> {
 /// Whether an address is on the account's own site.
 pub fn belongs(account: &Account, url: &str) -> bool {
     in_sites(&[site(&account.url)], &account.url, url)
+}
+
+/// Also the site that leads to its sign-in page.
+pub fn on_its_sites(account: &Account, url: &str) -> bool {
+    in_sites(&sites_of(account), &account.url, url)
 }
 
 /// The code alone. Has to have a digit, so that "nothing" is not one. Only numbers can be split,
@@ -1497,6 +1563,7 @@ mod tests {
         let account = |name: &str, url: &str| Account {
             name: name.into(),
             url: url.into(),
+            door: None,
         };
         let accounts = vec![
             account("school", SIGN_IN),
@@ -1769,6 +1836,9 @@ mod tests {
         assert_eq!(*site.browser.acts.borrow(), ["SignOut(school)"]);
         let ana = contact("1", "Ana");
         let denied = site.h.handle(&ana, "/accounts").await.unwrap();
+        // With none, it says that a new site needs nothing before.
+        let none = Site::new(FakeBrowser::default()).says("/accounts").await;
+        assert!(none.contains("you need nothing here first"), "{none}");
         assert!(denied.contains("Only my owner"));
         site.h.handle(&ana, "hi").await.unwrap();
         let tools = site.h.model.tools.borrow().last().unwrap().to_string();
@@ -1894,6 +1964,87 @@ mod tests {
         assert_eq!((site.did("Login"), site.state()), (0, State::Open));
     }
 
+    /// A site whose link leads to the sign-in page of this address.
+    async fn at_shared_login(address: &str, effect: &str) -> Site {
+        let mut site = school_page(FakeBrowser::default());
+        site.browser.shows.borrow_mut().url = address.into();
+        site.bot(
+            TOOL,
+            json!({ "task": "see my grades", "url": "https://school.test" }),
+        );
+        site.then("click", json!({ "element": "e3", "effect": effect }));
+        site.then("login", json!({}));
+        site.says("see my grades at school").await;
+        if site.state() == State::Yes {
+            site.says("yes").await;
+        }
+        site
+    }
+
+    /// The page in the middle only works on the way there, so the next time starts at the link.
+    #[tokio::test]
+    async fn a_password_can_be_for_the_page_of_another_service() {
+        // The link may need a "yes" before.
+        for (name, host, effect) in [
+            ("school", "id.school.test", "none"),
+            ("okta", "me.okta.com", "unsure"),
+        ] {
+            let mut site =
+                at_shared_login(&format!("https://{host}/sso?execution=e1s1"), effect).await;
+            site.browser.refuses.set(true);
+            site.says(&format!("/login joe {PASSWORD}")).await;
+            // The account is of the page that gets the password.
+            let login = format!("Login({name}, https://{host}/sso, joe");
+            assert_eq!(
+                (
+                    site.did(&login),
+                    site.did("Open(\"https://school.test/grades")
+                ),
+                (1, 0)
+            );
+            // Another try starts at the link.
+            site.browser.refuses.set(false);
+            site.finishes();
+            let told = site.says("/login joe other-Pass").await;
+            assert!(told.contains("It was sent"), "{told}");
+            assert_eq!(
+                (
+                    site.did(&login),
+                    site.did("Open(\"https://school.test/grades")
+                ),
+                (2, 1)
+            );
+
+            // Another day.
+            let account = Account {
+                name: name.into(),
+                url: format!("https://{host}/sso"),
+                door: None,
+            };
+            let key = door_key(&account);
+            let door = site.op.memory.setting(&key).unwrap().unwrap();
+            let mut site = school_page(FakeBrowser {
+                accounts: vec![account],
+                ..Default::default()
+            });
+            for memory in [&site.h.memory, &site.op.memory] {
+                memory.set_setting(&key, &door).unwrap();
+            }
+            let list = site.says("/accounts").await;
+            assert!(list.contains(&format!("{host}, for school.test")), "{list}");
+            site.bot(TOOL, json!({ "task": "see my grades", "account": name }));
+            let asked = site.says("my grades again").await;
+            assert!(
+                asked.contains(&format!("({host}) for school.test")),
+                "{asked}"
+            );
+            site.finishes();
+            site.says("yes").await;
+            assert_eq!(site.did("SignIn("), 1);
+            assert_eq!(site.did("From(https://school.test/grades)"), 1);
+        }
+    }
+
     #[tokio::test]
     async fn a_login_nobody_asked_for_reaches_no_model() {
         let mut site = Site::new(FakeBrowser::default());
@@ -1945,6 +2096,7 @@ mod tests {
         let accounts = vec![Account {
             name: "school".into(),
             url: SIGN_IN.into(),
+            door: None,
         }];
         let (mut site, asked) = at_login(FakeBrowser {
             accounts,
@@ -1974,6 +2126,7 @@ mod tests {
         let saved = |name: &str, url: &str| Account {
             name: name.into(),
             url: url.into(),
+            door: None,
         };
         let accounts = [
             saved("school", "https://school.other/"),

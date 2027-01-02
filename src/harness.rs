@@ -60,7 +60,7 @@ Reminders and messages still to be sent. To cancel one: /tasks cancel 3
 Signs in to the site that is open. Only when I ask for it. Then erase it from our chat.
 
 /accounts
-Sites I can sign in to. To sign out of one: /accounts signout school
+Sites whose password I already keep. For a new site, just ask me to open it. To sign out of one: /accounts signout school
 
 /model
 The AI models for our conversation. To change: /model qwen
@@ -515,7 +515,13 @@ impl<M: Model> Harness<M> {
 
     /// Without the list the bot still works, only without accounts.
     fn accounts(&self) -> Vec<Account> {
-        self.browser.accounts().unwrap_or_else(|error| {
+        let accounts = self.browser.accounts().and_then(|accounts| {
+            let accounts = accounts.into_iter();
+            accounts
+                .map(|account| browse::with_door(account, &self.memory))
+                .collect()
+        });
+        accounts.unwrap_or_else(|error| {
             eprintln!("the accounts could not be read: {error:#}");
             Vec::new()
         })
@@ -542,14 +548,16 @@ impl<M: Model> Harness<M> {
             return Ok("Use /accounts or /accounts signout <name>.".into());
         }
         if accounts.is_empty() {
-            return Ok("No account was added. Ask me to open a site that needs yours, and I say how to sign in.".into());
+            return Ok("I keep no password yet, and you need nothing here first. Ask me for what you want on the \
+                       site, like: see my grades on school.com. I open it and say when to send /login.".into());
         }
         let list: Vec<_> = accounts
             .iter()
-            .map(|account| format!("- {}: {}", account.name, browse::site(&account.url)))
+            .map(|account| format!("- {}", browse::describe(account)))
             .collect();
         Ok(format!(
-            "Accounts I can sign in to:\n{}\n\nTo sign out: /accounts signout <name>",
+            "Sites whose password I already keep:\n{}\n\nFor a new one, just ask me to open the \
+             site.\n\nTo sign out: /accounts signout <name>",
             list.join("\n")
         ))
     }
@@ -1254,9 +1262,11 @@ impl<M: Model> Harness<M> {
             return Ok(format!("Error: {error}"));
         }
         if let Some(url) = &first_page
-            && !browse::belongs(&account, url)
+            && !browse::on_its_sites(&account, url)
         {
-            return Ok("Error: that address is not on the account's site.".into());
+            return Ok(
+                "Error: that address is not on the account's site. Send it without account.".into(),
+            );
         }
         self.drop_notice()?;
         let (task, host) = (asked.task.clone(), browse::site(&account.url));
@@ -1533,7 +1543,8 @@ impl<M: Model> Harness<M> {
                      /tasks - lists what is still to be sent, and how to cancel it\n\
                      /login <user> <password> - signs in to the site that is open, only after the \
                      program asks for it\n\
-                     /accounts - lists the sites you can sign in to, and how to sign out of one\n\
+                     /accounts - lists the sites whose password is already kept, and how to sign \
+                     out of one. You can also sign in to any other site\n\
                      /model <name> - lists the AI models you can run on, or changes to one\n\
                      /effort <level> - shows or changes how much you think before answering\n\
                      /jobs - lists what was made for them, and how to stop, keep or erase it\n\
@@ -1544,8 +1555,10 @@ impl<M: Model> Harness<M> {
             text += &self.task_instructions()?;
             text += "\n\nFor something inside one of your owner's accounts, also use browse, with the \
                      account's name if it is in the list and with the site's address if it is not: \
-                     the program itself asks them to sign in. You never see the password. Never \
-                     ask for a password or a code.";
+                     the program itself asks them to sign in. \"Can you sign in to my account \
+                     on X?\" is asking you to do it: call browse at once, and never send them to \
+                     /accounts first. You never see the password. Never ask for a password or a \
+                     code.";
             text += browser;
         }
         if let Person::Contact { name, .. } = person {
@@ -1727,6 +1740,9 @@ pub(crate) mod tests {
             self.acts
                 .borrow_mut()
                 .push(format!("SignIn({})", account.name));
+            if let Some(door) = &account.door {
+                self.acts.borrow_mut().push(format!("From({door})"));
+            }
             if self.refuses.get() {
                 bail!("the site did not accept it");
             }
