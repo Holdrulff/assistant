@@ -238,6 +238,13 @@ impl Tasks {
         Ok(self.insert(&notice, at, "active")?.id)
     }
 
+    /// When this one was sent, if it was.
+    pub fn arrived_at(&self, id: i64) -> Result<Option<i64>> {
+        let sql = "SELECT sent_at FROM tasks WHERE id = ?1 AND state = 'done'";
+        let found = self.db.query_row(sql, [id], |row| row.get(0));
+        Ok(found.optional()?.flatten())
+    }
+
     /// Returns true once for each day.
     pub fn first_summary_of(&self, day: &str) -> Result<bool> {
         let sql = "INSERT INTO summary (id, day) VALUES (1, ?1)

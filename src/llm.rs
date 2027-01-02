@@ -81,6 +81,8 @@ pub struct Request<'a> {
     pub tools: &'a Value,
     /// When off, the model has to answer instead of asking for tools.
     pub may_call: bool,
+    /// The most that it may write, when it is not the usual.
+    pub max_tokens: Option<u32>,
 }
 
 /// What was said in an audio.
@@ -246,7 +248,8 @@ impl Api {
 
     fn body(&self, model: &Spec, effort: &str, request: &Request<'_>) -> Value {
         let mut messages = request.messages.to_vec();
-        let mut body = json!({ "model": model.id, "max_tokens": self.max_tokens });
+        let max_tokens = request.max_tokens.unwrap_or(self.max_tokens);
+        let mut body = json!({ "model": model.id, "max_tokens": max_tokens });
         let mut tools = !request.tools.is_null();
         match model.host {
             Host::DeepSeek => {
@@ -682,6 +685,7 @@ mod tests {
             messages,
             tools: &json!(["a tool"]),
             may_call,
+            max_tokens: None,
         };
         let wait = Duration::from_secs(1);
         model.complete(spec, "low", &request, wait).await
@@ -723,6 +727,7 @@ mod tests {
             messages: &messages,
             tools: &tools,
             may_call: true,
+            max_tokens: None,
         };
         let wait = Duration::from_secs(1);
         let reply = model.complete(&spec, "off", &request, wait).await.unwrap();
@@ -833,6 +838,7 @@ mod tests {
             messages: &[],
             tools: &Value::Null,
             may_call: false,
+            max_tokens: None,
         };
         let wait = Duration::from_secs(1);
         model.complete(&spec, "low", &request, wait).await.unwrap();

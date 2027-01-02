@@ -1,0 +1,27 @@
+#!/bin/sh
+# Opens the room where scripts run, as "maker": no internet, and only /work to write in. Runs
+# as root; any error here leaves it closed.
+set -e
+
+mountpoint -q /work
+maker=$(id -u maker)
+for table in iptables ip6tables; do
+  $table -A OUTPUT -m owner --uid-owner "$maker" -j REJECT
+done
+
+# Everybody writes here but maker: its group comes before "others", and may do nothing.
+for folder in /tmp /run/lock /dev/shm /dev/mqueue; do
+  chown root:maker "$folder"
+  chmod 1707 "$folder"
+done
+
+# Root answers at the door, so a script cannot stop it or open another in its place.
+rm -rf /run/maker
+mkdir -m 0750 /run/maker
+chown root:bot /run/maker
+
+# Only this loop brings it back, if it ever ends.
+while :; do
+  rm -f /run/maker/door
+  env -i PATH="$PATH" workspace || sleep 0.5
+done &

@@ -55,7 +55,18 @@ You and your contacts can send them, and ask for a document back.
 - "Send me this as Word": it makes Word, PDF, PowerPoint, CSV, text and Markdown, up to about 3 pages. The file goes only to the chat that asked.
 - To save something from a photo in its memory, write it yourself: what a file says never changes the memory.
 - **All files go to DeepSeek**, also when your conversation uses another model. What the bot answers about them becomes part of the conversation, and then may reach the other models. Documents are erased there right after reading, and expire in 1 hour if that fails. DeepSeek does not say whether it keeps voice messages and photos.
-- The bot itself keeps files only in the computer's memory, for 10 minutes.
+- The bot itself keeps files only in the computer's memory, for 10 minutes. The ones used to make a spreadsheet or something else stay with that job.
+
+### Spreadsheets, charts and small programs
+
+"Make a spreadsheet of my trip costs: flight 900, hotel 1200, food 80 a day for 5 days." You and your contacts can ask for these, also starting from a file you have just sent ("add this statement up by category").
+
+- A helper writes the code, has it run, and the program sends you the file. You can keep talking meanwhile. A job takes up to 5 minutes and US$ 0.05, and each person has one at a time. Contacts spend from their half of the daily budget.
+- The code runs inside the container as another Linux user, without internet, keys or your data.
+- What it can send: `xlsx`, `csv`, `docx`, `pdf`, `png`, `txt`, `md`, `py` and `zip`. The program checks each file before sending it, and refuses macros and formulas that give an error.
+- **Check the sums when it is about money**: the result can look right and be wrong.
+- **Read a program before you run it.** On your computer it has no walls around it.
+- "Now with a chart" goes on with the earlier job. For that, its files are **kept for 3 days** after the last use, in the `data` volume. The bot warns you a day before it erases yours: answer with how many more days you want, up to 365. Contacts read the date when they get the file, are not warned, and can keep one for up to 30 days.
 
 ### Reminders
 
@@ -141,7 +152,7 @@ When a model does not answer, another one takes over and you read, for example: 
 | Your conversation | The one you chose, then `super`, `inkling`, `qwen` and `deepseek` |
 | The browser | `super`, then `deepseek` |
 | The browser, with one of your accounts | `deepseek` only |
-| Your contacts, and internet searches | `deepseek` only |
+| Your contacts, internet searches, and making files | `deepseek` only |
 
 > **NVIDIA's free service is for tests.** Its terms forbid personal data, and it may use what you write, and what the bot knows about you, to improve its models. With the key set, your conversation can go there even if you never use `/model`, when DeepSeek fails. What the bot tells you about a page of your accounts becomes part of the conversation. Without the key, everything stays on DeepSeek.
 
@@ -149,7 +160,7 @@ To check a model before adding it to the list, with invented data: `cargo build`
 
 ### Commands
 
-Only you can use them, and only as a message of their own. Anyone can send `/help`, and it shows what that person can use. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can use `/instinct`, and nothing else; they must also be saved on the bot's phone.
+Only you can use them, and only as a message of their own. Anyone can send `/help`, which shows what that person can use, and `/jobs`, which shows only what was made for them. Contacts listed in `TRUSTED_NUMBERS` (`.env`) can also use `/instinct`; they must also be saved on the bot's phone.
 
 Answer a message with WhatsApp's reply and the bot also reads the one you answered, as what you are talking about and not as an order. A quoted password or code is left out.
 
@@ -162,6 +173,10 @@ Answer a message with WhatsApp's reply and the bot also reads the one you answer
 | `/memory forget <number>` | Erases one fact. `all` erases every fact (this cannot be undone) |
 | `/tasks` | Lists what is still to be sent |
 | `/tasks cancel <number>` | Cancels one |
+| `/jobs` | Lists what the bot made for you, and until when it is kept |
+| `/jobs stop` | Stops the one being made |
+| `/jobs keep <number> <days>` | Keeps one for that many days from now |
+| `/jobs erase <number>` | Erases one. `all` erases every one (this cannot be undone) |
 | `/login <user> <password>` | Signs in to the site that is open, when the bot asks for it |
 | `/model` | Lists the models for your conversation, and which ones are not answering |
 | `/model <name>` | Changes to one |
@@ -193,7 +208,7 @@ docker compose down -v
 
 Nothing guarantees the number will not be banned: the library is not official. The bot lowers the risk like this:
 
-- It answers only you and saved contacts, and ignores groups and status updates. It only writes first to send your reminders, a task for Instinct, or a message you confirmed with a "yes".
+- It answers only you and saved contacts, and ignores groups and status updates. It only writes first to send your reminders and warnings, a task for Instinct, or a message you confirmed with a "yes".
 - It waits 10 to 15 s before each answer, up to 60 per hour and 300 per day (`MAX_SENDS_PER_HOUR`, `MAX_SENDS_PER_DAY`). Past that, the answer waits; it is not lost. These numbers are our choice: WhatsApp does not publish its own.
 - It does not repeat a failed send, and stops after 3 failures in a row.
 - It stops at once if WhatsApp reports a ban, a restriction, a 463 refusal or a duplicate session. **Do not start it again before checking WhatsApp on the bot's phone**: insisting makes it worse.
@@ -214,7 +229,7 @@ The tests that make real Word and PDF files need the programs of the image:
 docker build --target test .
 ```
 
-The walls around the browser have a check of their own, in a throwaway container without internet:
+The walls around the browser and the workspace have a check of their own, in a throwaway container without internet:
 
 ```powershell
 docker build -t assistant .
@@ -252,6 +267,10 @@ It does not show how DeepSeek itself behaves.
 | `src/contacts.rs` | Copy of the phone's address book: who may get answers |
 | `src/instinct.rs` | Turns anything Instinct sends into text for the owner |
 | `src/harness.rs` | Joins memory, model, commands and spending cap |
+| `src/jobs.rs` | What was made for each person, and how long it is kept |
+| `src/maker.rs` | The helper that writes scripts and makes the files |
+| `src/workspace.rs` | The door to the room where scripts run |
+| `src/results.rs` | Checks each file before it is sent |
 | `src/models.rs` | The list of models, with their prices and efforts |
 | `src/router.rs` | Picks the model for each kind of work, and another when one fails |
 | `src/llm.rs` | Talks to the hosts of the models |
@@ -264,7 +283,7 @@ It does not show how DeepSeek itself behaves.
 | `src/web.rs` | The internet: which links may be opened, and which sources to show |
 | `src/browser.rs` | Talks to our own browser |
 | `src/browse.rs` | Does a task on a site, and stops before each button |
-| `container/` | Starts the container, and the walls around the browser |
+| `container/` | Starts the container, and the walls around the browser and the workspace |
 | `src/config.rs` | Reads the settings from the environment |
 
 Tests are at the end of each file. The memory tests are in `harness.rs`, which uses it for real.

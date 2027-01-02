@@ -26,6 +26,7 @@ use crate::harness::{Harness, has_secret};
 use crate::inbox::{Inbox, Incoming};
 use crate::instinct;
 use crate::llm::Model;
+use crate::maker::Made;
 use crate::pacer::Pacer;
 use crate::worker::{Channel, Worker};
 
@@ -37,7 +38,10 @@ const DOWNLOAD_WAIT: Duration = Duration::from_secs(90);
 /// Connects to WhatsApp and answers the owner and saved contacts until told to stop.
 pub async fn run(
     harness: Harness<impl Model>,
-    reports: mpsc::UnboundedReceiver<Report>,
+    (reports, made): (
+        mpsc::UnboundedReceiver<Report>,
+        mpsc::UnboundedReceiver<Made>,
+    ),
     owner: Owner,
     instinct: Option<String>,
     db_path: &str,
@@ -92,6 +96,8 @@ pub async fn run(
         channel: WhatsApp(bot.client()),
         pacer: Pacer::open(db_path, per_hour, per_day)?,
         reports,
+        made,
+        cut: Vec::new(),
         failures: 0,
         secret_in_log: false,
     };

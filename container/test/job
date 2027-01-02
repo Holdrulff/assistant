@@ -1,0 +1,10 @@
+#!/bin/sh
+# Asks the workspace for something as the bot does. Runs inside the container.
+# Usage: job <do> [name] with the script or the file on stdin. Prints the answer.
+body=$(mktemp)
+cat >"$body"
+{
+  printf '{"do":"%s","name":"%s","size":%s}\n' "$1" "${2:-}" "$(stat -c %s "$body")"
+  cat "$body"
+} | socat -t 90 - UNIX-CONNECT:/run/maker/door,retry=25,interval=0.2
+rm -f "$body"

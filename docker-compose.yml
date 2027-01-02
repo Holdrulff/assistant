@@ -17,6 +17,14 @@ services:
       - data:/data
       # Passwords and sessions, encrypted. Only the browser's user reads it.
       - vault:/home/browser/.agent-browser
+    # Where scripts work (10003 is "maker"). In memory, so nothing of them stays on the disk.
+    tmpfs:
+      - /work:size=200m,uid=10003,gid=10003,mode=0700
+    # No shared memory, queues or semaphores that stay after the script that made them.
+    sysctls:
+      - kernel.shmmni=0
+      - kernel.msgmni=0
+      - kernel.sem=0 0 0 0
     stdin_open: true
     tty: true
 

@@ -256,6 +256,13 @@ fn measure(ending: &str, bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 fn pdf_pages(bytes: &[u8]) -> Option<usize> {
     let mut pages = pages_in(bytes);
     // Newer files keep them in compressed groups.
+    let all = pdf_groups(bytes, |inside| pages += pages_in(inside))?;
+    Some(if all { pages } else { usize::MAX })
+}
+
+/// Unpacks each compressed group of objects. Nothing if one does not open, and false if they
+/// are too big.
+pub fn pdf_groups(bytes: &[u8], mut see: impl FnMut(&[u8])) -> Option<bool> {
     let mut rest = bytes;
     let mut left = MAX_UNPACKED;
     while let Some(at) = position(rest, b"/ObjStm") {
@@ -273,14 +280,11 @@ fn pdf_pages(bytes: &[u8]) -> Option<usize> {
         }
         left -= inside.len() as u64;
         if left == 0 {
-            return Some(usize::MAX);
+            return Some(false);
         }
-        pages += pages_in(&inside);
-        if pages > MAX_PAGES as usize {
-            break;
-        }
+        see(&inside);
     }
-    Some(pages)
+    Some(true)
 }
 
 /// How many times it says "/Type /Page", and not "/Type /Pages".
@@ -296,7 +300,7 @@ fn pages_in(text: &[u8]) -> usize {
     count
 }
 
-fn position(text: &[u8], wanted: &[u8]) -> Option<usize> {
+pub fn position(text: &[u8], wanted: &[u8]) -> Option<usize> {
     text.windows(wanted.len()).position(|part| part == wanted)
 }
 
@@ -306,8 +310,10 @@ fn number(from: &[u8], at: usize, size: usize) -> Option<usize> {
 }
 
 /// Something inside a zip file.
-struct Entry {
-    name: String,
+pub struct Entry {
+    pub name: String,
+    /// Size of its extra fields in the list.
+    extra: usize,
     method: usize,
     packed: usize,
     start: usize,
@@ -316,8 +322,7 @@ struct Entry {
 impl Entry {
     /// Unpacks it, because the size that it says may be a lie. Stops soon after the limit.
     fn real_size(&self, bytes: &[u8]) -> Option<u64> {
-        let file = bytes.get(self.start..)?;
-        let data = file.get(30 + number(file, 26, 2)? + number(file, 28, 2)?..)?;
+        let (file, data) = self.place(bytes)?;
         match self.method {
             // As it is. The size is written in two places, and the reader may believe either.
             0 => Some(self.packed.max(number(file, 18, 4)?) as u64),
@@ -328,10 +333,47 @@ impl Entry {
             _ => None,
         }
     }
+
+    /// What is in it, up to a limit.
+    pub fn unpack(&self, bytes: &[u8], most: u64) -> Option<Vec<u8>> {
+        let (_, data) = self.place(bytes)?;
+        let mut content = Vec::new();
+        match self.method {
+            0 => data
+                .get(..self.packed)?
+                .take(most)
+                .read_to_end(&mut content),
+            8 => DeflateDecoder::new(data)
+                .take(most)
+                .read_to_end(&mut content),
+            _ => return None,
+        }
+        .ok()?;
+        Some(content)
+    }
+
+    /// Whether the name beside the content is the same as in the list, and no extra field has
+    /// another one.
+    pub fn has_one_name(&self, bytes: &[u8]) -> bool {
+        let name = self.name.as_bytes();
+        self.place(bytes).is_some_and(|(file, _)| {
+            file.get(30..30 + name.len()) == Some(name)
+                && number(file, 26, 2) == Some(name.len())
+                && number(file, 28, 2) == Some(0)
+                && self.extra == 0
+        })
+    }
+
+    /// From where it starts, and from where its content does.
+    fn place<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let file = bytes.get(self.start..)?;
+        let data = file.get(30 + number(file, 26, 2)? + number(file, 28, 2)?..)?;
+        Some((file, data))
+    }
 }
 
 /// Everything in a zip file, from the list at its end. Nothing is unpacked.
-fn zip_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
+pub fn zip_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
     let end = bytes.windows(4).rposition(|part| part == b"PK\x05\x06")?;
     let end = &bytes[end..];
     let mut list = bytes.get(number(end, 16, 4)?..)?;
@@ -344,11 +386,16 @@ fn zip_entries(bytes: &[u8]) -> Option<Vec<Entry>> {
         let others = number(list, 30, 2)? + number(list, 32, 2)?;
         entries.push(Entry {
             name: String::from_utf8_lossy(list.get(46..46 + name)?).into_owned(),
+            extra: number(list, 30, 2)?,
             method: number(list, 10, 2)?,
             packed: number(list, 20, 4)?,
             start: number(list, 42, 4)?,
         });
         list = list.get(46 + name + others..)?;
+    }
+    // More than it says: other programs would find them.
+    if list.starts_with(b"PK\x01\x02") {
+        return None;
     }
     Some(entries)
 }
@@ -424,10 +471,26 @@ pub(crate) mod tests {
 
     /// A zip file with spaces in it. Each entry has a name, its size, and the size it says.
     fn zip_saying(entries: &[(&str, u32, u32)], compressed: bool) -> Vec<u8> {
+        let spaces: Vec<_> = entries
+            .iter()
+            .map(|(name, size, said)| (*name, vec![b' '; *size as usize], *said))
+            .collect();
+        zip_file(&spaces, compressed)
+    }
+
+    pub fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, data)| (*name, data.to_vec(), data.len() as u32))
+            .collect();
+        zip_file(&entries, true)
+    }
+
+    fn zip_file(entries: &[(&str, Vec<u8>, u32)], compressed: bool) -> Vec<u8> {
         let (mut file, mut list) = (Vec::new(), Vec::new());
         let method = if compressed { 8u16 } else { 0 };
-        for (name, size, said) in entries {
-            let mut data = vec![b' '; *size as usize];
+        for (name, data, said) in entries {
+            let (size, mut data) = (data.len() as u32, data.clone());
             if compressed {
                 let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
                 encoder.write_all(&data).unwrap();
@@ -597,11 +660,10 @@ pub(crate) mod tests {
     #[test]
     fn many_entries_that_grow_are_refused_soon() {
         let entries = vec![("xl/worksheets/a", 900_000, 1); 300];
+        let bytes = zip_saying(&entries, true);
+        // Only what we do with it: making it takes longer.
         let start = std::time::Instant::now();
-        assert_eq!(
-            open("xlsx", &zip_saying(&entries, true)).err(),
-            Some(TOO_MUCH)
-        );
+        assert_eq!(open("xlsx", &bytes).err(), Some(TOO_MUCH));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
