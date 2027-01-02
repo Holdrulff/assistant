@@ -515,16 +515,14 @@ impl<M: Model> Harness<M> {
 
     /// Without the list the bot still works, only without accounts.
     fn accounts(&self) -> Vec<Account> {
-        let accounts = self.browser.accounts().and_then(|accounts| {
-            let accounts = accounts.into_iter();
-            accounts
-                .map(|account| browse::with_door(account, &self.memory))
-                .collect()
-        });
-        accounts.unwrap_or_else(|error| {
+        let accounts = self.browser.accounts().unwrap_or_else(|error| {
             eprintln!("the accounts could not be read: {error:#}");
             Vec::new()
-        })
+        });
+        let accounts = accounts.into_iter();
+        accounts
+            .map(|account| browse::with_door(account, &self.memory))
+            .collect()
     }
 
     async fn accounts_command(&self, rest: &str) -> Result<String> {

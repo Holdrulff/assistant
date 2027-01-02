@@ -201,4 +201,10 @@ impl Memory {
         let all: Option<String> = self.db.query_row(sql, [], |row| row.get(0)).unwrap();
         all.unwrap_or_default()
     }
+
+    /// A value that cannot be read.
+    pub fn spoil_setting(&self, name: &str) {
+        let sql = "INSERT INTO settings (name, value) VALUES (?1, x'ff')";
+        self.db.execute(sql, [name]).unwrap();
+    }
 }

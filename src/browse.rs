@@ -1019,10 +1019,13 @@ fn door_key(account: &Account) -> String {
     format!("door:{}:{}", account.name, site(&account.url))
 }
 
-/// Adds the door that each one had the last time.
-pub fn with_door(mut account: Account, memory: &Memory) -> Result<Account> {
-    account.door = memory.setting(&door_key(&account))?;
-    Ok(account)
+/// Adds the door that it had the last time. Without it, it starts at the sign-in page.
+pub fn with_door(mut account: Account, memory: &Memory) -> Account {
+    account.door = memory.setting(&door_key(&account)).unwrap_or_else(|error| {
+        eprintln!("the door of {} could not be read: {error:#}", account.name);
+        None
+    });
+    account
 }
 
 /// The line that describes an element. A page could write a false line in a text of its own,
@@ -1843,6 +1846,15 @@ mod tests {
         site.h.handle(&ana, "hi").await.unwrap();
         let tools = site.h.model.tools.borrow().last().unwrap().to_string();
         assert!(!tools.contains("school"));
+    }
+
+    #[tokio::test]
+    async fn a_door_that_cannot_be_read_hides_no_account() {
+        let (mut site, _) = school(grades(), FakeBrowser::default()).await;
+        site.says("no").await;
+        site.h.memory.spoil_setting("door:school:school.test");
+        let list = site.says("/accounts").await;
+        assert!(list.contains("- school: school.test") && list.contains("- shop: shop.test"));
     }
 
     const PASSWORD: &str = "walrus Pass";
