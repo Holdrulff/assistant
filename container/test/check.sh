@@ -10,7 +10,7 @@ name=browser-check-$$
 failed=0
 
 cleanup() {
-  docker rm -fv "$name" "$name-site" "$name-stop" >/dev/null 2>&1
+  docker rm -fv "$name" "$name-site" "$name-stop" "$name-wall" >/dev/null 2>&1
   docker network rm "$name" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -54,6 +54,12 @@ work=$(sed -n 's/^ *- \(\/work:.*\)/\1/p' "$here/../../docker-compose.yml" | tr 
 docker run -d --name "$name-stop" --init --network none --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
   -e DEEPSEEK_API_KEY=made-up-key -e ALLOWED_WHATSAPP_NUMBER=5500000000000 "$image" >/dev/null
+
+# One where the walls cannot go up.
+docker run -d --name "$name-wall" --init --network none --cap-drop ALL \
+  --cap-add SETUID --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN --cap-add KILL \
+  --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
+  -e DEEPSEEK_API_KEY=made-up-key -e ALLOWED_WHATSAPP_NUMBER=5500000000000 -e VAULT_KEY="$vault_key" "$image" >/dev/null
 
 docker network create --internal "$name" >/dev/null
 docker run -d --name "$name-site" --network "$name" --network-alias site \
@@ -144,6 +150,57 @@ check "a new key has the right size" test "$(inside account key | tr -d '\n' | w
 check "no key, no accounts" not docker exec -e VAULT_KEY= "$name" account list
 check "an account is removed" inside account remove school
 check "and the bot no longer sees it" not as bot grep -q '"school"' /run/browser/accounts
+
+# The keeper. Each one tries what is not its own.
+keeper=$(inside pgrep -u keeper -x keeper)
+key=$(as bot keeper key)
+plugin() {
+  docker exec -i -u "$1" "$name" keeper plugin \
+    <<<'{"protocol":"agent-browser.plugin.v1","type":"credential.resolve","capability":"credential.read","request":{"itemRef":"school"}}'
+}
+# Asks at a door without our own program, and shows the answer.
+knock='
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(sys.argv[1])
+s.sendall(b"{\"do\":\"list\"}"); s.shutdown(1); print(s.recv(99))'
+knocks() { as "$1" python3 -c "$knock" "/run/keeper/$2/door" | grep -q "answer\|success"; }
+check "the keeper runs as a user of its own" test -n "$keeper"
+check "it answers the bot" knocks bot bot
+check "and shows the key for the page" test "${#key}" = 87
+check "it answers the browser" knocks browser browser
+check "which gets no password without permission" grep -q '"success":false.*no permission' <<<"$(plugin browser)"
+for user in browser maker proxy keeper root; do
+  check "the bot's door is closed to $user" not knocks "$user" bot
+done
+for user in bot maker proxy keeper root; do
+  check "the browser's door is closed to $user" not knocks "$user" browser
+done
+for user in bot browser maker proxy root; do
+  check "$user cannot open the folder of the vault" not as "$user" ls /var/lib/keeper
+done
+for user in bot browser maker proxy; do
+  check "$user cannot put a door in the keeper's place" not as "$user" sh -c \
+    'rm /run/keeper/bot/door || rm /run/keeper/browser/door || mv /run/keeper/bot /run/keeper/x || mv /run/keeper /run/x'
+done
+check "only its user reads the vault's file" test "$(as keeper stat -c '%a %U' /var/lib/keeper/vault)" = "600 keeper"
+check "the key of the vault is in no argument" not grep -q "$vault_key" <<<"$(inside ps -eo args)"
+check "nor in the output" not grep -q "$vault_key" <<<"$(docker logs "$name" 2>&1)"
+check "nobody looks into the keeper, not even its own user" not as keeper cat "/proc/$keeper/environ"
+check "it leaves no copy of its memory" inside grep -qE "Max core file size +0 +0" "/proc/$keeper/limits"
+check "it has no internet" not as keeper socat -T 2 - "TCP:$site:80,connect-timeout=3"
+check "nor reaches our other programs" not as keeper socat -T 2 - TCP:127.0.0.1:4750,connect-timeout=3
+check "which the bot does reach" as bot socat -T 2 - TCP:127.0.0.1:4750,connect-timeout=3
+check "nor sends a single packet" not as keeper python3 -c \
+  "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('$site', 53))"
+check "the same packet leaves from the bot" as bot python3 -c \
+  "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('$site', 53))"
+check "without VAULT_KEY it does not run" not docker exec "$name-stop" pgrep -u keeper
+check "without its walls it does not run" not docker exec "$name-wall" pgrep -u keeper
+check "and the bot runs without it" docker exec "$name-wall" pgrep -u bot -x assistant
+inside pkill -x keeper
+sleep 1
+check "another VAULT_KEY does not open the vault" grep -q "does not open" \
+  <<<"$(printf 'cd%.0s' {1..32} | docker exec -i -u keeper "$name" timeout 3 keeper serve 2>&1)"
 
 check "the browser cannot go online without the proxy" not as browser socat -T 2 - "TCP:$site:80,connect-timeout=3"
 check "the bot can" as bot socat -T 2 - "TCP:$site:80,connect-timeout=3"
@@ -300,6 +357,7 @@ check "without the proxy the browser is offline, not free" not shows http://site
 # The same container, as after the computer restarts.
 docker restart -t 1 "$name" >/dev/null
 sleep 3
+check "the keeper comes back with the same vault" test "$(as bot keeper key)" = "$key"
 check "the browser works after a restart" shows http://site/page "written by javascript"
 check "the workspace too" says "alive" <<'PY'
 print("alive")

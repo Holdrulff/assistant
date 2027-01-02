@@ -1,0 +1,13 @@
+#!/bin/sh
+# Puts the walls around the keeper of the passwords, and then starts it. Runs as root; any
+# error here leaves it off, and the bot runs without accounts.
+set -e
+[ -n "${VAULT_KEY:-}" ] || exit 0
+
+# It talks only through its two doors: no internet, and none of our other programs.
+for table in iptables ip6tables; do
+  $table -A OUTPUT -m owner --uid-owner "$(id -u keeper)" -j REJECT
+done
+as-user keeper chmod 700 /var/lib/keeper
+# Through its input, so that the key is in no argument and no environment.
+printf %s "$VAULT_KEY" | as-user keeper env -i /usr/local/bin/keeper serve &

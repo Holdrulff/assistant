@@ -13,11 +13,15 @@ services:
       - seccomp=container/seccomp.json
     # A heavy page in a browser with a window takes about 870 MB.
     mem_limit: 2g
+    # The same number: no swap, so a password in memory is not written to the disk.
+    memswap_limit: 2g
     shm_size: 256m
     volumes:
       - data:/data
       # Passwords and sessions, encrypted. Only the browser's user reads it.
       - vault:/home/browser/.agent-browser
+      # The accounts of the keeper, encrypted. Only its user reads it.
+      - keeper:/var/lib/keeper
     # Where scripts work (10003 is "maker"). In memory, so nothing of them stays on the disk.
     tmpfs:
       - /work:size=200m,uid=10003,gid=10003,mode=0700
@@ -31,4 +35,5 @@ services:
 
 volumes:
   vault:
+  keeper:
   data:

@@ -13,6 +13,7 @@ What comes after memory. Each batch has its own spec, and nothing is built befor
 | [7. Instagram](batch-7-instagram.md) | Not defined yet | Meta app, professional account | A purpose |
 | [8. A browser](batch-8-browser.md) | It reads pages DeepSeek cannot open, acts on sites and signs in to my accounts | None | The reader of 2, the "yes" of 1 |
 | [9. Several models](batch-9-models.md) | I choose the model of our conversation, and another one takes over when it fails | NVIDIA key, free and only for my own conversation | - |
+| [10. A page for passwords](batch-10-vault.md) | I add accounts on a page that seals the password, and nobody on the way can read it | Vercel | The accounts of 8 |
 
 Batches 1, 2, 3, 4, 8 and 9 are done. The browser was batch 7 until 1 January 2027, when the workspace became batch 4: older pull requests use the old numbers.
 
