@@ -1178,7 +1178,9 @@ fn account_name(host: &str, accounts: &[Account]) -> String {
     names.find(|name| !taken(name)).unwrap_or(name.clone())
 }
 
+/// "itau.com.br." is the same site as "itau.com.br".
 fn is_never_kept(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
     NEVER
         .split_whitespace()
         .any(|site| host == site || host.ends_with(&format!(".{site}")))
@@ -2084,6 +2086,7 @@ mod tests {
         for url in [
             "https://www.nubank.com.br/login",
             "https://login.live.com/",
+            "https://www.nubank.com.br./login",
             "http://school.test/login",
         ] {
             let (site, _) = on_form(&[finish()]).await;
