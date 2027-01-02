@@ -27,6 +27,13 @@ mkdir -m 0750 /run/browser
 chown browser:bot /run/browser
 [ -z "${VAULT_KEY:-}" ] || account publish || echo "The accounts could not be read." >&2
 
+# The browser's screen. Whoever reaches it sees the pages and could type in them.
+# The folder is of root because Xvfb opens its own to everybody.
+rm -rf /tmp/.X11-unix
+mkdir /tmp/.X11-unix
+chown root:browser /tmp/.X11-unix
+chmod 0770 /tmp/.X11-unix
+
 # The folder lets in only these two users, so the socket itself can be open.
 as-user browser env -i PATH="$PATH" HOME=/home/browser \
   AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium-sandboxed \

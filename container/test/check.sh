@@ -28,6 +28,8 @@ text_of() { as bot sh /ask "$@"; }
 shows() { grep -q "$2" <<<"$(text_of "$1")"; }
 bot_pid() { inside pgrep -u bot -x assistant; }
 
+job() { docker exec -i -u bot "$name" sh /job "$@"; }
+
 browser_has_keys() {
   as browser sh -c 'cat $(pgrep -u browser "socat|agent|chrom" | sed "s|.*|/proc/&/environ|") 2>/dev/null | grep -q made-up-key'
 }
@@ -45,6 +47,7 @@ sysctls=()
 while read -r sysctl; do
   sysctls+=(--sysctl "$sysctl")
 done < <(sed -n 's/^ *- \(kernel\..*\)/\1/p' "$here/../../docker-compose.yml" | tr -d '\r')
+memory=$(sed -n 's/^ *mem_limit: *//p' "$here/../../docker-compose.yml" | tr -d '\r')
 work=$(sed -n 's/^ *- \(\/work:.*\)/\1/p' "$here/../../docker-compose.yml" | tr -d '\r')
 
 # The bot itself, with a made-up number and no network. It is stopped at the end.
@@ -65,7 +68,7 @@ docker run -d --name "$name" --init --network "$name" -i -v "$here/ask:/ask:ro" 
   --tmpfs "$work" "${sysctls[@]}" \
   --cap-drop ALL "${caps[@]}" \
   --security-opt no-new-privileges:true --security-opt "seccomp=$here/../seccomp.json" \
-  --memory 1g --memory-swap 1g --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
+  --memory "$memory" --memory-swap "$memory" --shm-size 256m -e DEEPSEEK_API_KEY=made-up-key -e NVIDIA_API_KEY=made-up-key -e TEST_MODEL_API_KEY=made-up-key -e VAULT_KEY="$vault_key" \
   --entrypoint sh "$image" -c "printf '#!/bin/sh\nexec /usr/local/bin/smokescreen \"\$@\" --allow-address $site:80\n' > /usr/local/sbin/smokescreen
     chmod 755 /usr/local/sbin/smokescreen; as-user bot chmod 755 /data; exec start terminal" >/dev/null
 sleep 3
@@ -77,8 +80,23 @@ check "no program keeps a privilege" test -z "$(inside sh -c 'grep -h CapEff $(p
 check "nor does any have the keys at the start" not browser_has_keys
 check "reads a page made by javascript" shows http://site/page "written by javascript"
 
+who=$(text_of http://site/who)
+# Many sites refuse a browser without a window. We show that a program drives it, and hide nothing.
+check "the browser has a window" grep -q " Chrome/" <<<"$who"
+check "and still tells sites that a program drives it" grep -q "told=true" <<<"$who"
 check "reads a text that comes later" shows http://site/late "written later"
 
+# The screen shows pages of my accounts, and who reaches it could also type in them.
+screen='
+import os, socket
+def asks(address):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(address)
+    s.sendall(b"l\0\x0b\0" + bytes(8)); return s.recv(1) == b"\1"
+seen = 0
+for address in ["/tmp/.X11-unix/X9", "\0/tmp/.X11-unix/X9"]:
+    try: seen += asks(address)
+    except OSError: pass
+print("sees", seen)'
 # While a page is open: afterwards everything is closed.
 open=$(text_of http://site/page 30 '
   ps -eo args | grep -q "[c]hromium --type=renderer" && echo "chromium runs"
@@ -91,7 +109,14 @@ check "Chromium keeps its sandbox" not grep -q "no sandbox" <<<"$open"
 # NSpid lists one number for each namespace: two words mean that there is only ours.
 check "the page is in a namespace of its own" grep -qE "namespaces: [0-9]+ ([3-9])" <<<"$open"
 sleep 2
-check "nothing stays open afterwards" not inside pgrep -u browser "agent-browser|chrom"
+check "nothing stays open afterwards" not inside pgrep -u browser "agent-browser|chrom|Xvfb"
+docker exec -u bot "$name" sh /ask http://site/page 30 "sleep 8" >/dev/null &
+sleep 6
+sees() { as "$1" python3 -c "$screen" | grep -q "sees $2"; }
+check "the browser reaches its screen" sees browser 1
+check "the bot does not" sees bot 0
+check "nor does a script" grep -q "sees 0" <<<"$(job run <<<"$screen")"
+wait $!
 check "the browser cannot read the bot'\''s data" not as browser ls /data
 check "the browser cannot read the bot'\''s keys" not as browser cat "/proc/$bot/environ"
 check "no program of the browser has the keys" not browser_has_keys
@@ -137,7 +162,6 @@ check "the memory did run out" inside grep -q "^oom_kill [1-9]" /sys/fs/cgroup/m
 check "works after it" shows http://site/page "written by javascript"
 
 # The workspace. Each script prints what it could do.
-job() { docker exec -i -u bot "$name" sh /job "$@"; }
 says() { grep -q "$1" <<<"$(job run)"; }
 check "a script runs as a user of its own" says "uid 10003" <<'PY'
 import os; print("uid", os.getuid())

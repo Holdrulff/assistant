@@ -11,7 +11,8 @@ services:
       - no-new-privileges:true
       # Docker's own profile, plus what Chromium's sandbox needs.
       - seccomp=container/seccomp.json
-    mem_limit: 1g
+    # A heavy page in a browser with a window takes about 870 MB.
+    mem_limit: 2g
     shm_size: 256m
     volumes:
       - data:/data

@@ -43,6 +43,7 @@ case "$method $path $in" in
 esac && exit
 case $path in
   /page) page '<title>Test</title><script>document.write("written by " + "javascript")</script>' ;;
+  /who) page '<script>document.write(`${navigator.userAgent} told=${navigator.webdriver}`)</script>' ;;
   /late) page '<p id=a>Loading</p><script>setTimeout(() => { a.textContent = "written later" }, 1500)</script>' ;;
   /secret) page 'the secret of the house' ;;
   /to-secret) go http://site:81/secret ;;
