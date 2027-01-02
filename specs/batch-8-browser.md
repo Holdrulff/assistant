@@ -68,7 +68,7 @@ Versions are pinned, and the two downloads are checked by SHA-256 in the Dockerf
 3. `socat` with `agent-browser mcp`, with a clean environment (`env -i`).
 4. The bot. If the browser part fails to start, the bot runs without it and says so in the log.
 
-**Compose:** `init: true`, `cap_drop: ALL`, then only `SETUID`, `SETGID`, `SETPCAP`, `NET_ADMIN` and `CHOWN` for the script, and `KILL` so that `docker stop` reaches the bot. Its programs do not keep them; `no-new-privileges`; 1 GB of memory; 256 MB of `/dev/shm`; our `seccomp` profile.
+**Compose:** `init: true`, `cap_drop: ALL`, then only `SETUID`, `SETGID`, `SETPCAP`, `NET_ADMIN` and `CHOWN` for the script, and `KILL` so that `docker stop` reaches the bot. Its programs do not keep them; `no-new-privileges`; 2 GB of memory (1 GB before the window); 256 MB of `/dev/shm`; our `seccomp` profile.
 
 ### Traps found in the test
 
@@ -77,6 +77,7 @@ Versions are pinned, and the two downloads are checked by SHA-256 in the Dockerf
 3. **Chromium skips the proxy for local addresses.** `AGENT_BROWSER_PROXY_BYPASS=<-loopback>` stops that.
 4. **It opens `file://`**, and read `/etc/passwd`. Our code accepts only `http` and `https`.
 5. **Its own confirmation expires in 60 seconds.** We use the "yes" of 1.3.
+6. **Without a window, many sites refuse it** (added in January 2027). Of 12 public pages, 6 opened without a window and 9 with one. So it has a window, on a screen that exists only in memory (`Xvfb`) and that only its own user reaches. This hides nothing: the browser still tells each site that a program drives it (`navigator.webdriver`). The other 3 asked to prove I am not a robot, and there we stop. A heavy page went from 484 to 868 MB, so the container has 2 GB.
 
 ## 8.2 Reading a link
 

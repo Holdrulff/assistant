@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates chromium chromium-sandbox iptables procps socat \
+      ca-certificates chromium chromium-sandbox iptables procps socat xvfb \
       libreoffice-calc-nogui python3-docx python3-matplotlib python3-openpyxl python3-xlsxwriter \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 10001 bot && useradd --uid 10002 --create-home browser && useradd --uid 10003 maker \

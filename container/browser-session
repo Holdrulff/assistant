@@ -1,14 +1,22 @@
 #!/bin/sh
 # One conversation with the browser. Only one runs at a time, so anything left from the last
 # one is stuck: kill it. This also throws away its cookies.
-pkill -KILL -u browser 'agent-browser|chrom'
+pkill -KILL -u browser 'agent-browser|chrom|Xvfb'
 rm -rf /tmp/browser ~/.agent-browser/tmp && mkdir -m 0700 /tmp/browser
-TMPDIR=/tmp/browser agent-browser mcp --tools core,state
+# Many sites refuse a browser without a window, so it gets one, on a screen only in memory.
+# "local" is a second way in, which ignores who owns the folder.
+rm -f /tmp/.X9-lock /tmp/.X11-unix/X9
+Xvfb :9 -screen 0 1280x800x24 -nolisten tcp -nolisten local >/dev/null 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -S /tmp/.X11-unix/X9 ] && break
+  sleep 0.2
+done
+DISPLAY=:9 AGENT_BROWSER_HEADED=1 TMPDIR=/tmp/browser agent-browser mcp --tools core,state
 # An account may have been added with /login. The bot reads only names and addresses.
 if [ -n "${AGENT_BROWSER_ENCRYPTION_KEY:-}" ]; then
   agent-browser auth list --json >/run/browser/accounts.new &&
     mv /run/browser/accounts.new /run/browser/accounts
 fi
 # Nobody is using it any more. The pictures go too.
-pkill -KILL -u browser 'agent-browser|chrom'
+pkill -KILL -u browser 'agent-browser|chrom|Xvfb'
 rm -rf /tmp/browser ~/.agent-browser/tmp
