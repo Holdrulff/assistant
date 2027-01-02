@@ -55,7 +55,7 @@ one container
 - Each script starts with no network, an empty environment, and limits on time, memory, processes and file size. When it ends, everything it started is killed.
 - Shared memory, queues and semaphores are closed, since they would stay after the script.
 - `/work` is a small disk in memory with a fixed size. It has only the job that is running, and is emptied after it.
-- `maker` cannot read `/data`, the keys, the browser's vault or its sessions.
+- `maker` cannot read `/data`, the keys, the browser's vault or its sessions. The start closes `/data`, because a volume made by an early version is open, as the real one was.
 - Inside: Python with what makes spreadsheets, charts, Word and PDF. **Nothing is installed during a job.** What is missing goes into the image, in a pull request.
 - If the workspace fails to start, the bot runs without it and says so in the log.
 

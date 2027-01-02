@@ -1,4 +1,6 @@
 #!/bin/sh
+# A volume made by an early version is open to the other users. Without this, nothing starts.
+as-user bot chmod 700 /data || exit 1
 start-browser || echo "The browser did not start: the bot runs without it." >&2
 start-workspace || echo "The workspace did not start: the bot runs without it." >&2
 # The bot never has the key of the vault.
