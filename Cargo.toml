@@ -1,3 +1,8 @@
+# The keeper is a program of its own, so that few libraries get near the passwords.
+[workspace]
+members = ["keeper"]
+default-members = [".", "keeper"]
+
 [package]
 name = "assistant"
 version = "0.1.0"
