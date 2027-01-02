@@ -1,10 +1,18 @@
-FROM rust:1.96-slim-trixie AS build
+# Only the list of libraries, so that changing our code does not compile them again.
+FROM rust:1.96-slim-trixie AS libraries
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY keeper/Cargo.toml ./keeper/
+RUN mkdir src keeper/src && echo 'fn main() {}' | tee src/main.rs > keeper/src/main.rs && touch keeper/src/lib.rs
+
+# Cleans the empty programs, or cargo could take them for ours.
+FROM libraries AS build
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked && cargo clean --release -p assistant -p keeper
 COPY src ./src
 COPY container/never ./container/never
 COPY keeper ./keeper
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/app/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked && cp target/release/assistant target/release/keeper /
 
 # The programs that make documents. Debian's pandoc cannot make Word files in its sandbox.
@@ -19,10 +27,15 @@ RUN mkdir /programs \
     && tar -xJf /tmp/typst.tar.xz -C /programs --strip-components=1 --no-same-owner --wildcards "*/typst"
 
 # Only built with: docker build --target test .
-FROM build AS test
+FROM libraries AS test
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo test --no-run --locked && cargo clean -p assistant -p keeper
 COPY --from=documents /programs /usr/local/bin/
 RUN mkdir /usr/local/share/no-files
-RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/app/target \
+COPY src ./src
+COPY container/never ./container/never
+COPY keeper ./keeper
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo test --locked -- --include-ignored
 
 FROM debian:trixie-slim
