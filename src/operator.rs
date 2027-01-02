@@ -26,7 +26,8 @@ const MAX_COST_USD: f64 = 0.03;
 pub struct Operator<M: Model> {
     pub model: M,
     pub router: Rc<Router>,
-    /// Only for the budget and the clock: it never reads what is remembered.
+    /// Only for the budget, the clock and the doors of the accounts: it never reads what is
+    /// remembered about the person.
     pub memory: Memory,
     pub browser: Box<dyn Browser>,
     pub limits: Limits,
@@ -177,11 +178,15 @@ impl<M: Model> Operator<M> {
                 browsing.renew();
                 match order {
                     Order::Say(text) => browsing.said(&text),
-                    Order::Yes => browsing.confirmed().await?,
+                    Order::Yes => {
+                        browsing.confirmed().await?;
+                        browsing.keep_door(&self.memory)?;
+                    }
                     Order::Code(code) => browsing.type_code(&code).await?,
                     Order::Login { user, password } => {
                         let accounts = self.browser.accounts()?;
                         browsing.log_in(&accounts, &user, &password).await?;
+                        browsing.keep_door(&self.memory)?;
                     }
                     Order::Refuse => {
                         if browsing.refused() {

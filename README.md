@@ -137,6 +137,7 @@ Everything after the user's name is the password. The program takes this message
 - A wrong password is not tried again: you are told, and can send another `/login`.
 - If the site asks for a code, the bot asks you for it. Send only the code. It is typed once, erased, and never shown to a model. If you take more than 5 minutes, it is not used. **Send a code only when the message starts with 🔑 and you have just signed in to that account.**
 - If the site wants an approval on your phone, approve it and answer `ok`.
+- **When the password is for another service**, such as a university's sign-in, Google or Okta, the bot also remembers the link of the site that leads there, and starts at it the next time. The password is typed only on the address you approved, even if the site leads somewhere else later.
 - The session is kept, encrypted, so the next time usually needs no password or code. `/accounts signout school` forgets it.
 - Banks, gov.br, WhatsApp and most email are refused: whoever has one of them can take the rest. Google is accepted: **do not use your main one**, since its email can reset your other passwords. The list, `container/never`, is short, so do not add others like them.
 - Whoever holds your unlocked phone can use these accounts. Whoever controls your PC has the passwords.
@@ -182,7 +183,7 @@ Answer a message with WhatsApp's reply and the bot also reads the one you answer
 | `/model <name>` | Changes to one |
 | `/effort` | Lists how much your model can think |
 | `/effort <level>` | Changes it |
-| `/accounts` | Lists the sites it can sign in to |
+| `/accounts` | Lists the sites whose password it already keeps. A new site needs nothing here: just ask |
 | `/accounts signout <name>` | Forgets a session. The password stays |
 | `/instinct <task>` | Sends the task to Instinct and brings its replies back to you |
 

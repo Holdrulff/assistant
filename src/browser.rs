@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::browse::{belongs, site};
+
 /// For everything: opening, reading and closing.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -43,8 +45,12 @@ pub trait Browser {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Account {
     pub name: String,
-    /// The sign-in page.
+    /// The sign-in page. The password is typed only on its site.
     pub url: String,
+    /// The address of the site that leads to the sign-in page, when it is of another service.
+    /// The vault does not know it.
+    #[serde(skip)]
+    pub door: Option<String>,
 }
 
 /// An open browser.
@@ -269,11 +275,31 @@ impl Session for OpenBrowser {
         if let Err(error) = in_time(load).await {
             eprintln!("no session kept for {}: {error:#}", account.name);
         }
-        self.act(Action::Open(account.url.clone())).await?;
+        let address = account.door.as_ref().unwrap_or(&account.url);
+        self.act(Action::Open(address.clone())).await?;
+        if account.door.is_some() {
+            // It can go through some pages by itself.
+            self.act(Action::Wait).await?;
+        }
         let url = in_time(call(&self.0, "agent_browser_get_url", json!({}))).await?;
         // A site that is already signed in usually goes somewhere else.
-        if !same_page(&url, &account.url) && !self.asks(ASKS_PASSWORD).await? {
+        let (signs_in_here, asks) = match &account.door {
+            None => {
+                let asks = same_page(&url, &account.url) || self.asks(ASKS_PASSWORD).await?;
+                (belongs(account, &url), asks)
+            }
+            // The site with the door can have a search field, or a sign-in of its own.
+            Some(_) => match site(&url) == site(&account.url) {
+                // The first page may ask only for the user name.
+                true => (true, self.asks(ASKS_TEXT).await?),
+                false => (false, self.asks(ASKS_PASSWORD).await?),
+            },
+        };
+        if !asks {
             return Ok(false);
+        }
+        if !signs_in_here {
+            bail!("this is not the page that the password is for, so I typed nothing");
         }
 
         self.enter_password(account).await?;
@@ -320,6 +346,9 @@ impl Session for OpenBrowser {
 // Fixed questions to the page. Nobody else chooses what runs in it.
 // Some sites keep a hidden field for it on the page of the user name.
 const ASKS_PASSWORD: &str = "[...document.querySelectorAll('input[type=password]')].some(field => field.offsetWidth > 9 && \
+     field.checkVisibility({ opacityProperty: true, visibilityProperty: true }))";
+const ASKS_TEXT: &str = "[...document.querySelectorAll('input:not([type]), input[type=text], input[type=email], \
+     input[type=tel], input[type=password]')].some(field => field.offsetWidth > 9 && \
      field.checkVisibility({ opacityProperty: true, visibilityProperty: true }))";
 const SHOWS_PASSWORD: &str =
     "[...document.querySelectorAll('input[type=password]')].some(field => !!field.value)";
@@ -530,6 +559,7 @@ mod tests {
         Account {
             name: "school".into(),
             url: "https://school.test/login".into(),
+            door: None,
         }
     }
 
@@ -552,6 +582,77 @@ mod tests {
         drop(session);
         let calls = server.await.unwrap();
         assert!(!calls.iter().any(|call| call.contains("auth_login")));
+    }
+
+    #[tokio::test]
+    async fn a_kept_password_is_not_typed_on_another_site() {
+        let (session, server) = open(|tool| {
+            says(match tool {
+                "agent_browser_get_url" => "https://evil.test/login",
+                _ => "true",
+            })
+        })
+        .await;
+        assert!(session.sign_in(&account()).await.is_err());
+        drop(session);
+        let calls = server.await.unwrap();
+        assert!(!calls.iter().any(|call| call.contains("auth_login")));
+    }
+
+    /// What is done with an account whose sign-in page belongs to another service.
+    async fn from_its_door(answer: fn(&str) -> Option<Value>) -> (Result<bool>, String) {
+        let (session, server) = open(answer).await;
+        let account = Account {
+            door: Some("https://shop.test/enter".into()),
+            ..account()
+        };
+        let signed_in = session.sign_in(&account).await;
+        drop(session);
+        (signed_in, server.await.unwrap().join(" "))
+    }
+
+    #[tokio::test]
+    async fn an_account_of_another_service_starts_at_its_door() {
+        // Still signed in: the door leads inside.
+        let (signed_in, calls) = from_its_door(|tool| {
+            says(match tool {
+                "agent_browser_get_url" => "https://shop.test/home",
+                _ => "false",
+            })
+        })
+        .await;
+        assert!(!signed_in.unwrap() && !calls.contains("auth_login"));
+        assert!(calls.contains("https://shop.test/enter") && !calls.contains("school.test/login"));
+
+        // It leads to the service, on a page that first asks for the user name.
+        let (_, calls) = from_its_door(|tool| {
+            says(match tool {
+                "agent_browser_get_url" => "https://school.test/user?visit=7",
+                _ => "true",
+            })
+        })
+        .await;
+        assert!(calls.contains("auth_login"));
+
+        // To choose one of the accounts there, or agree, nothing is typed.
+        let (signed_in, calls) = from_its_door(|tool| {
+            says(match tool {
+                "agent_browser_get_url" => "https://school.test/choose",
+                _ => "false",
+            })
+        })
+        .await;
+        assert!(!signed_in.unwrap() && !calls.contains("auth_login"));
+
+        // The door itself never gets the password.
+        let (signed_in, calls) = from_its_door(|tool| {
+            says(match tool {
+                "agent_browser_get_url" => "https://shop.test/enter",
+                _ => "true",
+            })
+        })
+        .await;
+        assert!(signed_in.is_err() && !calls.contains("auth_login"));
     }
 
     /// The vault finds no password on the page of the user name. Returns what was done next.
